@@ -37,8 +37,8 @@ const DEFAULT_MAX_ENTRIES: usize = 100_000;
 /// using [`validate_username_token`](crate::validate_username_token) via the server builder
 /// do not need to manage the cache directly. Consider interior-mutability refactoring in v0.2.
 pub struct RotatingNonceCache {
-    current: HashSet<String>,
-    previous: HashSet<String>,
+    current: HashSet<Vec<u8>>,
+    previous: HashSet<Vec<u8>>,
     bucket_start: Instant,
     half_window_secs: u64,
     max_entries: usize,
@@ -51,30 +51,30 @@ impl RotatingNonceCache {
     }
 
     /// Create a new cache with explicit time-window and per-bucket entry cap.
+    /// `half_window_secs` is clamped to at least 1 second to prevent division/loop issues.
     pub fn with_max_entries(half_window_secs: u64, max_entries: usize) -> Self {
         Self {
             current: HashSet::new(),
             previous: HashSet::new(),
             bucket_start: Instant::now(),
-            half_window_secs,
-            max_entries,
+            half_window_secs: half_window_secs.max(1),
+            max_entries: max_entries.max(1),
         }
     }
 
-    /// Check nonce for replay and insert if not seen. Returns Err on replay.
+    /// Check raw decoded nonce bytes for replay and insert if not seen. Returns Err on replay.
     ///
-    /// If the current bucket is at capacity (`max_entries`), a **forced rotation**
-    /// is performed before inserting: the current bucket becomes the previous bucket
-    /// and a fresh empty bucket is started.  This bounds memory use at the cost of
-    /// a narrow window where very recently-rotated nonces are no longer tracked —
-    /// a DoS flood that exhausts the cap is still bounded, and normal traffic is
-    /// not disrupted.
-    pub fn check_and_insert(&mut self, nonce: &str) -> Result<(), SoapFault> {
+    /// Keying on decoded raw bytes prevents replay bypasses via Base64 padding/whitespace
+    /// variations of the same nonce.
+    pub fn check_and_insert_bytes(&mut self, nonce: &[u8]) -> Result<(), SoapFault> {
         self.rotate_if_needed();
 
         // Check for replay before potentially rotating due to capacity.
         if self.current.contains(nonce) || self.previous.contains(nonce) {
-            return Err(SoapFault::sender("WS-Security nonce replay detected"));
+            return Err(SoapFault::wsse(
+                "FailedCheck",
+                "WS-Security nonce replay detected",
+            ));
         }
 
         // If current bucket is full, force a rotation to bound memory use.
@@ -83,8 +83,13 @@ impl RotatingNonceCache {
             self.bucket_start = Instant::now();
         }
 
-        self.current.insert(nonce.to_string());
+        self.current.insert(nonce.to_vec());
         Ok(())
+    }
+
+    /// Check nonce string for replay and insert if not seen. Returns Err on replay.
+    pub fn check_and_insert(&mut self, nonce: &str) -> Result<(), SoapFault> {
+        self.check_and_insert_bytes(nonce.as_bytes())
     }
 
     fn rotate_if_needed(&mut self) {

@@ -4,25 +4,184 @@ use crate::fault::SoapFault;
 use crate::wsdl::definitions::SoapVersion;
 use bytes::Bytes;
 
+const SOAP12_NS: &[u8] = b"http://www.w3.org/2003/05/soap-envelope";
+const SOAP11_NS: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
+
+/// Metadata and raw XML bytes for a single direct child of `<soap:Header>`.
+#[derive(Debug, Clone)]
+pub struct HeaderBlock {
+    pub namespace: Option<String>,
+    pub local_name: String,
+    pub must_understand: bool,
+    /// `SOAP-ENV:actor` (SOAP 1.1) or `env:role` (SOAP 1.2), if present.
+    pub role_or_actor: Option<String>,
+    /// Self-contained XML bytes for this header block (with inherited xmlns re-emitted).
+    pub raw: Bytes,
+}
+
+impl HeaderBlock {
+    /// Returns `true` if this header block is targeted at this SOAP node (ultimate receiver)
+    /// according to SOAP 1.1 §4.2.2 (`actor`) or SOAP 1.2 Part 1 §2.2 (`role`).
+    pub fn targets_ultimate_receiver(&self, version: &SoapVersion) -> bool {
+        match (&self.role_or_actor, version) {
+            (None, _) => true,
+            (Some(actor), SoapVersion::Soap11) => {
+                actor == "http://schemas.xmlsoap.org/soap/actor/next"
+            }
+            (Some(role), SoapVersion::Soap12) => {
+                role == "http://www.w3.org/2003/05/soap-envelope/role/next"
+                    || role == "http://www.w3.org/2003/05/soap-envelope/role/ultimateReceiver"
+            }
+        }
+    }
+
+    /// Returns `true` if this header explicitly targets the SOAP 1.2 `none` role
+    /// (MUST NOT be processed per SOAP 1.2 Part 1 §2.2).
+    pub fn is_role_none(&self) -> bool {
+        self.role_or_actor.as_deref()
+            == Some("http://www.w3.org/2003/05/soap-envelope/role/none")
+    }
+}
+
 #[derive(Debug)]
 pub struct ParsedEnvelope {
     pub soap_version: SoapVersion,
     /// Raw bytes for each child of soap:Header (may be empty if no Header)
     pub header_children: Vec<Bytes>,
-    /// The Body first child element as self-contained XML bytes.
+    /// Structured metadata + raw bytes for each child of soap:Header
+    pub header_blocks: Vec<HeaderBlock>,
+    /// The Body first child element as self-contained XML bytes (empty if `<Body/>`).
     /// Ancestor namespace declarations are re-emitted on the fragment root.
     pub body_element: Bytes,
 }
 
-/// Detect SOAP version from Content-Type header value.
-pub fn detect_soap_version(content_type: &str) -> Result<SoapVersion, SoapFault> {
-    if content_type.contains("application/soap+xml") {
-        Ok(SoapVersion::Soap12)
-    } else if content_type.contains("text/xml") {
-        Ok(SoapVersion::Soap11)
+/// Parsed HTTP `Content-Type` header for SOAP 1.1 / 1.2 requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedContentType {
+    pub soap_version: SoapVersion,
+    /// The `action="..."` parameter on `application/soap+xml` (SOAP 1.2 Part 2 §6.5 / RFC 3902).
+    pub action: Option<String>,
+    /// The `charset` parameter, if present.
+    pub charset: Option<String>,
+}
+
+/// Error returned when an HTTP `Content-Type` header is unsupported (HTTP 415).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentTypeError {
+    UnsupportedMediaType(String),
+    UnsupportedCharset(String),
+}
+
+/// Parse an HTTP `Content-Type` header per RFC 9110 §8.3.1, SOAP 1.1 §6.1, and SOAP 1.2 Part 2 §7.1.2.
+///
+/// Media type matching is case-insensitive on the media-type essence (before `;`).
+/// Extracts `action` (SOAP 1.2) and validates `charset` (UTF-8 supported).
+pub fn parse_content_type(content_type: &str) -> Result<ParsedContentType, ContentTypeError> {
+    let mut parts = content_type.split(';');
+    let essence = parts.next().unwrap_or("").trim();
+
+    let soap_version = if essence.eq_ignore_ascii_case("application/soap+xml") {
+        SoapVersion::Soap12
+    } else if essence.eq_ignore_ascii_case("text/xml") {
+        SoapVersion::Soap11
     } else {
-        Err(SoapFault::version_mismatch())
+        return Err(ContentTypeError::UnsupportedMediaType(essence.to_string()));
+    };
+
+    let mut action: Option<String> = None;
+    let mut charset: Option<String> = None;
+
+    for param in parts {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = param.split_once('=') {
+            let key = k.trim();
+            let val = unquote_param(v.trim());
+            if key.eq_ignore_ascii_case("charset") {
+                if !val.eq_ignore_ascii_case("utf-8") && !val.eq_ignore_ascii_case("utf8") {
+                    return Err(ContentTypeError::UnsupportedCharset(val));
+                }
+                charset = Some(val);
+            } else if key.eq_ignore_ascii_case("action") && soap_version == SoapVersion::Soap12 {
+                action = Some(val);
+            }
+        }
     }
+
+    Ok(ParsedContentType {
+        soap_version,
+        action,
+        charset,
+    })
+}
+
+fn unquote_param(v: &str) -> String {
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        // Unescape RFC 9110 quoted-pair (`\"` / `\\`)
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        v.to_string()
+    }
+}
+
+/// Detect SOAP version from Content-Type header value.
+#[cfg(test)]
+pub fn detect_soap_version(content_type: &str) -> Result<SoapVersion, SoapFault> {
+    parse_content_type(content_type)
+        .map(|p| p.soap_version)
+        .map_err(|_| SoapFault::version_mismatch())
+}
+
+/// Append an attribute value inside double quotes, escaping any literal `"` as `&quot;`
+/// so single-quoted input attributes containing `"` stay well-formed XML.
+fn push_attr_value(buf: &mut Vec<u8>, val: &[u8]) {
+    for &b in val {
+        if b == b'"' {
+            buf.extend_from_slice(b"&quot;");
+        } else {
+            buf.push(b);
+        }
+    }
+}
+
+/// Check if an element has an `env:encodingStyle` attribute (forbidden on SOAP 1.2
+/// Envelope, Header, and Body per SOAP 1.2 Part 1 §5.1.1).
+fn check_no_soap12_encoding_style(
+    e: &quick_xml::events::BytesStart<'_>,
+    ns_bindings: &[(String, String)],
+) -> Result<(), SoapFault> {
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
+        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
+        if let Some((prefix, local)) = key.split_once(':') {
+            if local == "encodingStyle" {
+                let uri = ns_bindings
+                    .iter()
+                    .find(|(p, _)| p == prefix)
+                    .map(|(_, u)| u.as_bytes());
+                if uri == Some(SOAP12_NS) {
+                    return Err(SoapFault::sender(
+                        "SOAP 1.2 forbids encodingStyle on Envelope, Header, and Body",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parse a SOAP envelope from raw bytes.
@@ -30,17 +189,14 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
     use quick_xml::events::Event;
     use quick_xml::NsReader;
 
-    const SOAP12_NS: &[u8] = b"http://www.w3.org/2003/05/soap-envelope";
-    const SOAP11_NS: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
-
     let mut reader = NsReader::from_reader(input);
     // Do NOT trim text — significant whitespace and entity-reference fragments
     // (emitted as separate Text events by quick-xml) must be preserved so that
     // text content like `&lt;hello&gt; &amp; world` round-trips faithfully.
-    // Whitespace-only text nodes between elements are harmless in the raw bytes.
 
-    // Step 1: Find the Envelope start element
+    // Step 1: Find the Envelope document (root) element
     let soap_version;
+    let expected_soap_ns: &[u8];
     let mut envelope_ns_bindings: Vec<(String, String)> = Vec::new();
 
     loop {
@@ -49,50 +205,70 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
             .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
         {
             (_, Event::Eof) => return Err(SoapFault::sender("Missing SOAP Envelope element")),
+            (_, Event::DocType(_)) => {
+                return Err(SoapFault::sender(
+                    "Document Type Declaration (DTD) is forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::Decl(_)) | (_, Event::Comment(_)) => {}
+            (_, Event::Text(t)) if !t.as_ref().iter().all(|b| b.is_ascii_whitespace()) => {
+                return Err(SoapFault::sender(
+                    "Unexpected character data before SOAP Envelope",
+                ));
+            }
             (resolved_ns, Event::Start(e)) => {
                 let local = e.local_name();
-                if local.as_ref() == b"Envelope" {
-                    let ns_bytes = match resolved_ns {
-                        quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
-                        _ => Vec::new(),
-                    };
-                    if ns_bytes == SOAP12_NS {
-                        soap_version = SoapVersion::Soap12;
-                    } else if ns_bytes == SOAP11_NS {
-                        soap_version = SoapVersion::Soap11;
-                    } else {
-                        return Err(SoapFault::sender("Unknown SOAP Envelope namespace"));
-                    }
-                    // Collect namespace bindings by inspecting attributes
-                    for attr in e.attributes() {
-                        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
-                        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                        if key.starts_with("xmlns:") {
-                            let prefix = key.trim_start_matches("xmlns:").to_string();
-                            let value = std::str::from_utf8(attr.value.as_ref())
-                                .unwrap_or("")
-                                .to_string();
-                            envelope_ns_bindings.push((prefix, value));
-                        } else if key == "xmlns" {
-                            envelope_ns_bindings.push((
-                                String::new(),
-                                std::str::from_utf8(attr.value.as_ref())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            ));
-                        }
-                    }
-                    break;
+                if local.as_ref() != b"Envelope" {
+                    return Err(SoapFault::sender(
+                        "Root element must be SOAP Envelope",
+                    ));
                 }
-                // Skip any non-Envelope start elements (e.g., XML declaration processing)
+                let ns_bytes = match resolved_ns {
+                    quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
+                    _ => Vec::new(),
+                };
+                if ns_bytes == SOAP12_NS {
+                    soap_version = SoapVersion::Soap12;
+                    expected_soap_ns = SOAP12_NS;
+                } else if ns_bytes == SOAP11_NS {
+                    soap_version = SoapVersion::Soap11;
+                    expected_soap_ns = SOAP11_NS;
+                } else {
+                    return Err(SoapFault::version_mismatch());
+                }
+                collect_ns_from_attrs(&e, &mut envelope_ns_bindings)?;
+                if soap_version == SoapVersion::Soap12 {
+                    check_no_soap12_encoding_style(&e, &envelope_ns_bindings)?;
+                }
+                break;
+            }
+            (resolved_ns, Event::Empty(e)) => {
+                let local = e.local_name();
+                if local.as_ref() != b"Envelope" {
+                    return Err(SoapFault::sender("Root element must be SOAP Envelope"));
+                }
+                let ns_bytes = match resolved_ns {
+                    quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
+                    _ => Vec::new(),
+                };
+                if ns_bytes != SOAP12_NS && ns_bytes != SOAP11_NS {
+                    return Err(SoapFault::version_mismatch());
+                }
+                return Err(SoapFault::sender("Missing Body"));
             }
             _ => {}
         }
     }
 
-    // Step 2: Scan Envelope children for Header and Body
-    let mut header_children: Vec<Bytes> = Vec::new();
+    // Step 2: Scan Envelope children for optional Header (before Body) and mandatory Body
+    let mut header_blocks: Vec<HeaderBlock> = Vec::new();
     let mut body_element: Option<Bytes> = None;
+    let mut found_header = false;
     let mut found_body = false;
 
     loop {
@@ -100,41 +276,144 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
             .read_resolved_event()
             .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
         {
-            (_, Event::Eof) => break,
+            (_, Event::Eof) => {
+                return Err(SoapFault::sender("Unexpected EOF before closing Envelope"));
+            }
+            (_, Event::DocType(_)) => {
+                return Err(SoapFault::sender(
+                    "Document Type Declaration (DTD) is forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::Text(t)) if !t.as_ref().iter().all(|b| b.is_ascii_whitespace()) => {
+                return Err(SoapFault::sender(
+                    "Unexpected character data inside SOAP Envelope",
+                ));
+            }
             (resolved_ns, Event::Start(e)) => {
                 let ns_bytes = match &resolved_ns {
                     quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
                     _ => Vec::new(),
                 };
                 let local = e.local_name();
-                let is_soap_ns = ns_bytes == SOAP12_NS || ns_bytes == SOAP11_NS;
+                let is_soap_ns = ns_bytes == expected_soap_ns;
 
                 if is_soap_ns && local.as_ref() == b"Header" {
-                    // Accumulate namespaces declared on the Header element itself
+                    if found_body {
+                        return Err(SoapFault::sender("SOAP Header must precede Body"));
+                    }
+                    if found_header {
+                        return Err(SoapFault::sender("Duplicate SOAP Header element"));
+                    }
+                    found_header = true;
                     let mut header_ns_bindings = envelope_ns_bindings.clone();
-                    collect_ns_from_attrs(&e, &mut header_ns_bindings);
-                    // Collect all Header children, passing all in-scope ns bindings
-                    header_children = collect_header_children(&mut reader, &header_ns_bindings)?;
+                    collect_ns_from_attrs(&e, &mut header_ns_bindings)?;
+                    if soap_version == SoapVersion::Soap12 {
+                        check_no_soap12_encoding_style(&e, &header_ns_bindings)?;
+                    }
+                    header_blocks = collect_header_children(
+                        &mut reader,
+                        &header_ns_bindings,
+                        &soap_version,
+                    )?;
                 } else if is_soap_ns && local.as_ref() == b"Body" {
+                    if found_body {
+                        return Err(SoapFault::sender("Duplicate SOAP Body element"));
+                    }
                     found_body = true;
-                    // Accumulate namespaces declared on the Body element itself
                     let mut body_ns_bindings = envelope_ns_bindings.clone();
-                    collect_ns_from_attrs(&e, &mut body_ns_bindings);
-                    // Extract first child of Body, passing all in-scope ns bindings
-                    body_element = Some(extract_body_first_child(
+                    collect_ns_from_attrs(&e, &mut body_ns_bindings)?;
+                    if soap_version == SoapVersion::Soap12 {
+                        check_no_soap12_encoding_style(&e, &body_ns_bindings)?;
+                    }
+                    let (body_bytes, consumed_body_end) = extract_body_first_child(
                         &mut reader,
                         &body_ns_bindings,
                         &soap_version,
-                    )?);
-                    // Skip until Body end
-                    skip_to_end(&mut reader, b"Body")?;
-                } else {
-                    // Skip unknown Envelope children
+                    )?;
+                    body_element = Some(body_bytes);
+                    if !consumed_body_end {
+                        skip_to_end(&mut reader, b"Body")?;
+                    }
+                } else if soap_version == SoapVersion::Soap11 && found_body && !ns_bytes.is_empty()
+                {
+                    // SOAP 1.1 §4.1 permits namespace-qualified trailing elements after Body
                     skip_element(&mut reader)?;
+                } else {
+                    return Err(SoapFault::sender(
+                        "Unexpected child element in SOAP Envelope",
+                    ));
+                }
+            }
+            (resolved_ns, Event::Empty(e)) => {
+                let ns_bytes = match &resolved_ns {
+                    quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
+                    _ => Vec::new(),
+                };
+                let local = e.local_name();
+                let is_soap_ns = ns_bytes == expected_soap_ns;
+
+                if is_soap_ns && local.as_ref() == b"Header" {
+                    if found_body {
+                        return Err(SoapFault::sender("SOAP Header must precede Body"));
+                    }
+                    if found_header {
+                        return Err(SoapFault::sender("Duplicate SOAP Header element"));
+                    }
+                    let mut header_ns_bindings = envelope_ns_bindings.clone();
+                    collect_ns_from_attrs(&e, &mut header_ns_bindings)?;
+                    if soap_version == SoapVersion::Soap12 {
+                        check_no_soap12_encoding_style(&e, &header_ns_bindings)?;
+                    }
+                    found_header = true;
+                } else if is_soap_ns && local.as_ref() == b"Body" {
+                    if found_body {
+                        return Err(SoapFault::sender("Duplicate SOAP Body element"));
+                    }
+                    let mut body_ns_bindings = envelope_ns_bindings.clone();
+                    collect_ns_from_attrs(&e, &mut body_ns_bindings)?;
+                    if soap_version == SoapVersion::Soap12 {
+                        check_no_soap12_encoding_style(&e, &body_ns_bindings)?;
+                    }
+                    found_body = true;
+                    body_element = Some(Bytes::new());
+                } else if soap_version == SoapVersion::Soap11 && found_body && !ns_bytes.is_empty()
+                {
+                    // SOAP 1.1 §4.1 permits namespace-qualified trailing elements after Body
+                } else {
+                    return Err(SoapFault::sender(
+                        "Unexpected child element in SOAP Envelope",
+                    ));
                 }
             }
             (_, Event::End(_)) => break, // End of Envelope
             _ => {}
+        }
+    }
+
+    // Step 3: Verify no trailing content after </Envelope> (XML 1.0 §2.1)
+    loop {
+        match reader
+            .read_resolved_event()
+            .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
+        {
+            (_, Event::Eof) => break,
+            (_, Event::Comment(_)) => {}
+            (_, Event::Text(t)) if t.as_ref().iter().all(|b| b.is_ascii_whitespace()) => {}
+            (_, Event::DocType(_)) | (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "DTD/Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
+            _ => {
+                return Err(SoapFault::sender(
+                    "Unexpected content after closing SOAP Envelope",
+                ));
+            }
         }
     }
 
@@ -143,57 +422,139 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
     }
 
     let body_element = body_element.unwrap_or_default();
+    let header_children = header_blocks.iter().map(|b| b.raw.clone()).collect();
 
     Ok(ParsedEnvelope {
         soap_version,
         header_children,
+        header_blocks,
         body_element,
     })
 }
 
-/// Collect namespace declarations (xmlns:prefix="uri" or xmlns="uri") from a start element's
-/// attributes and append them to `bindings`.  Existing entries are NOT removed — later
-/// declarations for the same prefix will just shadow earlier ones when we emit them.  Because
-/// we emit only the first binding we find for each prefix (own-element attrs come after
-/// ancestor ones in the Vec), we must push *before* existing entries so they take precedence.
-/// We use a prepend strategy: insert at the front so the caller's dedup logic (which skips
-/// prefixes already declared by the element's own attrs) sees element-own decls first.
+/// Collect namespace declarations (`xmlns:prefix="uri"` or `xmlns="uri"`) from a start element's
+/// attributes and prepend them to `bindings`, removing any shadowed bindings with the same prefix.
 fn collect_ns_from_attrs(
     e: &quick_xml::events::BytesStart<'_>,
     bindings: &mut Vec<(String, String)>,
-) {
-    // Collect new bindings from this element's attributes.
+) -> Result<(), SoapFault> {
     let mut new_bindings: Vec<(String, String)> = Vec::new();
-    for attr in e.attributes().flatten() {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
         let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-        if key.starts_with("xmlns:") {
-            let prefix = key.trim_start_matches("xmlns:").to_string();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
             let value = std::str::from_utf8(attr.value.as_ref())
                 .unwrap_or("")
                 .to_string();
-            new_bindings.push((prefix, value));
+            let prefix_s = prefix.to_string();
+            if seen.insert(prefix_s.clone()) {
+                new_bindings.push((prefix_s, value));
+            }
         } else if key == "xmlns" {
             let value = std::str::from_utf8(attr.value.as_ref())
                 .unwrap_or("")
                 .to_string();
-            new_bindings.push((String::new(), value));
+            if seen.insert(String::new()) {
+                new_bindings.push((String::new(), value));
+            }
         }
     }
-    // Prepend new bindings so they shadow inherited ones with the same prefix.
-    // (The emit helper checks `own_attr_keys` to avoid re-emitting, so order matters.)
-    let mut merged = new_bindings;
-    merged.append(bindings);
-    *bindings = merged;
+
+    for (prefix, uri) in bindings.drain(..) {
+        if seen.insert(prefix.clone()) {
+            new_bindings.push((prefix, uri));
+        }
+    }
+    *bindings = new_bindings;
+    Ok(())
+}
+
+/// Parse `mustUnderstand` and `actor`/`role` attributes on a direct child of `<soap:Header>`.
+fn parse_header_block_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    resolved_ns: &quick_xml::name::ResolveResult<'_>,
+    inherited_ns: &[(String, String)],
+    soap_version: &SoapVersion,
+) -> Result<(Option<String>, String, bool, Option<String>), SoapFault> {
+    let local_name = std::str::from_utf8(e.local_name().as_ref())
+        .unwrap_or("")
+        .to_string();
+    let namespace = match resolved_ns {
+        quick_xml::name::ResolveResult::Bound(ns) => {
+            Some(std::str::from_utf8(ns.0).unwrap_or("").to_string())
+        }
+        _ => None,
+    };
+
+    // Build effective namespace map for resolving prefixed attributes on this header block
+    let mut effective_ns = inherited_ns.to_vec();
+    collect_ns_from_attrs(e, &mut effective_ns)?;
+
+    let expected_soap_ns = match soap_version {
+        SoapVersion::Soap12 => SOAP12_NS,
+        SoapVersion::Soap11 => SOAP11_NS,
+    };
+
+    let mut must_understand = false;
+    let mut role_or_actor: Option<String> = None;
+
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute in Header"))?;
+        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
+        if let Some((prefix, local)) = key.split_once(':') {
+            let attr_ns = effective_ns
+                .iter()
+                .find(|(p, _)| p == prefix)
+                .map(|(_, u)| u.as_bytes());
+            if attr_ns == Some(expected_soap_ns) {
+                let val = attr
+                    .unescape_value()
+                    .map_err(|_| SoapFault::sender("Invalid attribute value in Header"))?;
+                if local == "mustUnderstand" {
+                    must_understand = match soap_version {
+                        SoapVersion::Soap11 => match val.as_ref() {
+                            "1" => true,
+                            "0" => false,
+                            other => {
+                                return Err(SoapFault::sender(format!(
+                                    "Invalid SOAP 1.1 mustUnderstand value: '{other}'"
+                                )));
+                            }
+                        },
+                        SoapVersion::Soap12 => match val.as_ref() {
+                            "1" | "true" => true,
+                            "0" | "false" => false,
+                            other => {
+                                return Err(SoapFault::sender(format!(
+                                    "Invalid SOAP 1.2 mustUnderstand value: '{other}'"
+                                )));
+                            }
+                        },
+                    };
+                } else if (*soap_version == SoapVersion::Soap12 && local == "role")
+                    || (*soap_version == SoapVersion::Soap11 && local == "actor")
+                {
+                    role_or_actor = Some(val.into_owned());
+                }
+            }
+        }
+    }
+
+    Ok((namespace, local_name, must_understand, role_or_actor))
 }
 
 fn collect_header_children(
     reader: &mut quick_xml::NsReader<&[u8]>,
     ns_bindings: &[(String, String)],
-) -> Result<Vec<Bytes>, SoapFault> {
+    soap_version: &SoapVersion,
+) -> Result<Vec<HeaderBlock>, SoapFault> {
     use quick_xml::events::Event;
     let mut children = Vec::new();
     let mut depth = 0i32;
     let mut current_buf = Vec::new();
+    let mut current_meta: Option<(Option<String>, String, bool, Option<String>)> = None;
 
     loop {
         match reader
@@ -201,50 +562,61 @@ fn collect_header_children(
             .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
         {
             (_, Event::Eof) => return Err(SoapFault::sender("Unexpected EOF in Header")),
-            (_, Event::Start(e)) => {
+            (_, Event::DocType(_)) => {
+                return Err(SoapFault::sender(
+                    "Document Type Declaration (DTD) is forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
+            (resolved_ns, Event::Start(e)) => {
                 if depth == 0 {
-                    // New child element — start collecting.
-                    // Re-emit envelope namespace bindings on the child root so that
-                    // parsers consuming the extracted bytes can resolve prefixes like
-                    // wsse:, wsu:, tds: etc. that were declared on the Envelope element.
+                    current_meta = Some(parse_header_block_attrs(
+                        &e,
+                        &resolved_ns,
+                        ns_bindings,
+                        soap_version,
+                    )?);
                     current_buf.clear();
                     current_buf.extend_from_slice(b"<");
                     current_buf.extend_from_slice(e.name().as_ref());
 
-                    // Collect the element's own attribute keys (to avoid double-declaring).
                     let mut own_attr_keys: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
-                    let own_attrs: Vec<_> = e.attributes().filter_map(|a| a.ok()).collect();
-                    for attr in &own_attrs {
+                    let mut own_attrs = Vec::new();
+                    for attr in e.attributes() {
+                        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
                         own_attr_keys.insert(
                             std::str::from_utf8(attr.key.as_ref())
                                 .unwrap_or("")
                                 .to_string(),
                         );
+                        own_attrs.push(attr);
                     }
 
-                    // Emit inherited namespace bindings first (skip if already declared on element).
                     for (prefix, uri) in ns_bindings {
                         let key = if prefix.is_empty() {
                             "xmlns".to_string()
                         } else {
                             format!("xmlns:{prefix}")
                         };
-                        if !own_attr_keys.contains(&key) {
+                        if own_attr_keys.insert(key.clone()) {
                             current_buf.extend_from_slice(b" ");
                             current_buf.extend_from_slice(key.as_bytes());
                             current_buf.extend_from_slice(b"=\"");
-                            current_buf.extend_from_slice(uri.as_bytes());
+                            push_attr_value(&mut current_buf, uri.as_bytes());
                             current_buf.extend_from_slice(b"\"");
                         }
                     }
 
-                    // Emit element's own attributes.
                     for attr in &own_attrs {
                         current_buf.extend_from_slice(b" ");
                         current_buf.extend_from_slice(attr.key.as_ref());
                         current_buf.extend_from_slice(b"=\"");
-                        current_buf.extend_from_slice(attr.value.as_ref());
+                        push_attr_value(&mut current_buf, attr.value.as_ref());
                         current_buf.extend_from_slice(b"\"");
                     }
                     current_buf.extend_from_slice(b">");
@@ -256,57 +628,64 @@ fn collect_header_children(
                         current_buf.extend_from_slice(b" ");
                         current_buf.extend_from_slice(attr.key.as_ref());
                         current_buf.extend_from_slice(b"=\"");
-                        current_buf.extend_from_slice(attr.value.as_ref());
+                        push_attr_value(&mut current_buf, attr.value.as_ref());
                         current_buf.extend_from_slice(b"\"");
                     }
                     current_buf.extend_from_slice(b">");
                 }
                 depth += 1;
             }
-            (_, Event::Empty(e)) => {
+            (resolved_ns, Event::Empty(e)) => {
                 if depth == 0 {
-                    // Self-closing child element — re-emit inherited ns bindings (same as Start case).
+                    let (namespace, local_name, must_understand, role_or_actor) =
+                        parse_header_block_attrs(&e, &resolved_ns, ns_bindings, soap_version)?;
                     current_buf.clear();
                     current_buf.extend_from_slice(b"<");
                     current_buf.extend_from_slice(e.name().as_ref());
 
                     let mut own_attr_keys: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
-                    let own_attrs: Vec<_> = e.attributes().filter_map(|a| a.ok()).collect();
-                    for attr in &own_attrs {
+                    let mut own_attrs = Vec::new();
+                    for attr in e.attributes() {
+                        let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
                         own_attr_keys.insert(
                             std::str::from_utf8(attr.key.as_ref())
                                 .unwrap_or("")
                                 .to_string(),
                         );
+                        own_attrs.push(attr);
                     }
 
-                    // Emit inherited namespace bindings first (skip if already declared).
                     for (prefix, uri) in ns_bindings {
                         let key = if prefix.is_empty() {
                             "xmlns".to_string()
                         } else {
                             format!("xmlns:{prefix}")
                         };
-                        if !own_attr_keys.contains(&key) {
+                        if own_attr_keys.insert(key.clone()) {
                             current_buf.extend_from_slice(b" ");
                             current_buf.extend_from_slice(key.as_bytes());
                             current_buf.extend_from_slice(b"=\"");
-                            current_buf.extend_from_slice(uri.as_bytes());
+                            push_attr_value(&mut current_buf, uri.as_bytes());
                             current_buf.extend_from_slice(b"\"");
                         }
                     }
 
-                    // Emit element's own attributes.
                     for attr in &own_attrs {
                         current_buf.extend_from_slice(b" ");
                         current_buf.extend_from_slice(attr.key.as_ref());
                         current_buf.extend_from_slice(b"=\"");
-                        current_buf.extend_from_slice(attr.value.as_ref());
+                        push_attr_value(&mut current_buf, attr.value.as_ref());
                         current_buf.extend_from_slice(b"\"");
                     }
                     current_buf.extend_from_slice(b"/>");
-                    children.push(Bytes::copy_from_slice(&current_buf));
+                    children.push(HeaderBlock {
+                        namespace,
+                        local_name,
+                        must_understand,
+                        role_or_actor,
+                        raw: Bytes::copy_from_slice(&current_buf),
+                    });
                     current_buf.clear();
                 } else {
                     current_buf.extend_from_slice(b"<");
@@ -316,7 +695,7 @@ fn collect_header_children(
                         current_buf.extend_from_slice(b" ");
                         current_buf.extend_from_slice(attr.key.as_ref());
                         current_buf.extend_from_slice(b"=\"");
-                        current_buf.extend_from_slice(attr.value.as_ref());
+                        push_attr_value(&mut current_buf, attr.value.as_ref());
                         current_buf.extend_from_slice(b"\"");
                     }
                     current_buf.extend_from_slice(b"/>");
@@ -324,7 +703,6 @@ fn collect_header_children(
             }
             (_, Event::End(e)) => {
                 if depth == 0 {
-                    // End of Header element itself
                     break;
                 }
                 depth -= 1;
@@ -332,17 +710,28 @@ fn collect_header_children(
                 current_buf.extend_from_slice(e.name().as_ref());
                 current_buf.extend_from_slice(b">");
                 if depth == 0 {
-                    // Finished a child element
-                    children.push(Bytes::copy_from_slice(&current_buf));
+                    let (namespace, local_name, must_understand, role_or_actor) = current_meta
+                        .take()
+                        .unwrap_or((None, String::new(), false, None));
+                    children.push(HeaderBlock {
+                        namespace,
+                        local_name,
+                        must_understand,
+                        role_or_actor,
+                        raw: Bytes::copy_from_slice(&current_buf),
+                    });
                     current_buf.clear();
                 }
             }
             (_, Event::Text(t)) if depth > 0 => {
                 current_buf.extend_from_slice(t.as_ref());
             }
+            (_, Event::CData(c)) if depth > 0 => {
+                current_buf.extend_from_slice(b"<![CDATA[");
+                current_buf.extend_from_slice(c.as_ref());
+                current_buf.extend_from_slice(b"]]>");
+            }
             (_, Event::GeneralRef(r)) if depth > 0 => {
-                // Re-emit entity reference as &name; so text content is
-                // preserved faithfully (e.g. &lt; stays as &lt; in the bytes).
                 current_buf.extend_from_slice(b"&");
                 current_buf.extend_from_slice(r.as_ref());
                 current_buf.extend_from_slice(b";");
@@ -355,48 +744,54 @@ fn collect_header_children(
 }
 
 /// Extract the first child of Body with all in-scope namespace declarations re-emitted.
+/// Returns `(body_bytes, consumed_body_end)` — `body_bytes` is empty if `<Body></Body>` has no children.
 fn extract_body_first_child(
     reader: &mut quick_xml::NsReader<&[u8]>,
     envelope_ns_bindings: &[(String, String)],
     _soap_version: &SoapVersion,
-) -> Result<Bytes, SoapFault> {
+) -> Result<(Bytes, bool), SoapFault> {
     use quick_xml::events::Event;
 
-    // Find the first start element inside Body
     loop {
         match reader
             .read_resolved_event()
             .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
         {
-            (_, Event::Eof) => return Err(SoapFault::sender("Missing Body child element")),
+            (_, Event::Eof) => return Err(SoapFault::sender("Unexpected EOF in Body")),
+            (_, Event::DocType(_)) => {
+                return Err(SoapFault::sender(
+                    "Document Type Declaration (DTD) is forbidden in SOAP messages",
+                ));
+            }
+            (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
             (_, Event::Start(e)) => {
-                // Found first child — build self-contained bytes
                 let mut buf = Vec::new();
                 buf.extend_from_slice(b"<");
                 buf.extend_from_slice(e.name().as_ref());
 
-                // Collect the element's own xmlns attributes
                 let mut own_prefixes = std::collections::HashSet::new();
                 let mut attr_buf = Vec::new();
                 for attr in e.attributes() {
                     let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
                     let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                    if key.starts_with("xmlns:") {
-                        let prefix = key.trim_start_matches("xmlns:").to_string();
-                        own_prefixes.insert(prefix);
+                    if let Some(prefix) = key.strip_prefix("xmlns:") {
+                        own_prefixes.insert(prefix.to_string());
                     } else if key == "xmlns" {
                         own_prefixes.insert(String::new());
                     }
                     attr_buf.extend_from_slice(b" ");
                     attr_buf.extend_from_slice(attr.key.as_ref());
                     attr_buf.extend_from_slice(b"=\"");
-                    attr_buf.extend_from_slice(attr.value.as_ref());
+                    push_attr_value(&mut attr_buf, attr.value.as_ref());
                     attr_buf.extend_from_slice(b"\"");
                 }
 
-                // Re-emit ancestor namespace declarations not overridden by this element
                 for (prefix, uri) in envelope_ns_bindings {
-                    if !own_prefixes.contains(prefix.as_str()) {
+                    if own_prefixes.insert(prefix.clone()) {
                         if prefix.is_empty() {
                             buf.extend_from_slice(b" xmlns=\"");
                         } else {
@@ -404,16 +799,14 @@ fn extract_body_first_child(
                             buf.extend_from_slice(prefix.as_bytes());
                             buf.extend_from_slice(b"=\"");
                         }
-                        buf.extend_from_slice(uri.as_bytes());
+                        push_attr_value(&mut buf, uri.as_bytes());
                         buf.extend_from_slice(b"\"");
                     }
                 }
 
-                // Now append the element's own attributes
                 buf.extend_from_slice(&attr_buf);
                 buf.extend_from_slice(b">");
 
-                // Collect remaining content until matching end tag
                 let mut depth = 1i32;
                 loop {
                     match reader
@@ -421,7 +814,17 @@ fn extract_body_first_child(
                         .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
                     {
                         (_, Event::Eof) => {
-                            return Err(SoapFault::sender("Unexpected EOF in Body child"))
+                            return Err(SoapFault::sender("Unexpected EOF in Body child"));
+                        }
+                        (_, Event::DocType(_)) => {
+                            return Err(SoapFault::sender(
+                                "Document Type Declaration (DTD) is forbidden in SOAP messages",
+                            ));
+                        }
+                        (_, Event::PI(_)) => {
+                            return Err(SoapFault::sender(
+                                "Processing Instructions are forbidden in SOAP messages",
+                            ));
                         }
                         (_, Event::Start(e2)) => {
                             depth += 1;
@@ -433,7 +836,7 @@ fn extract_body_first_child(
                                 buf.extend_from_slice(b" ");
                                 buf.extend_from_slice(attr.key.as_ref());
                                 buf.extend_from_slice(b"=\"");
-                                buf.extend_from_slice(attr.value.as_ref());
+                                push_attr_value(&mut buf, attr.value.as_ref());
                                 buf.extend_from_slice(b"\"");
                             }
                             buf.extend_from_slice(b">");
@@ -447,29 +850,29 @@ fn extract_body_first_child(
                                 buf.extend_from_slice(b" ");
                                 buf.extend_from_slice(attr.key.as_ref());
                                 buf.extend_from_slice(b"=\"");
-                                buf.extend_from_slice(attr.value.as_ref());
+                                push_attr_value(&mut buf, attr.value.as_ref());
                                 buf.extend_from_slice(b"\"");
                             }
                             buf.extend_from_slice(b"/>");
                         }
                         (_, Event::End(e2)) => {
                             depth -= 1;
-                            if depth == 0 {
-                                buf.extend_from_slice(b"</");
-                                buf.extend_from_slice(e2.name().as_ref());
-                                buf.extend_from_slice(b">");
-                                break;
-                            }
                             buf.extend_from_slice(b"</");
                             buf.extend_from_slice(e2.name().as_ref());
                             buf.extend_from_slice(b">");
+                            if depth == 0 {
+                                break;
+                            }
                         }
                         (_, Event::Text(t)) => {
                             buf.extend_from_slice(t.as_ref());
                         }
+                        (_, Event::CData(c)) => {
+                            buf.extend_from_slice(b"<![CDATA[");
+                            buf.extend_from_slice(c.as_ref());
+                            buf.extend_from_slice(b"]]>");
+                        }
                         (_, Event::GeneralRef(r)) => {
-                            // Re-emit entity reference as &name; so text content is
-                            // preserved faithfully (e.g. &lt; stays as &lt; in the bytes).
                             buf.extend_from_slice(b"&");
                             buf.extend_from_slice(r.as_ref());
                             buf.extend_from_slice(b";");
@@ -478,10 +881,9 @@ fn extract_body_first_child(
                     }
                 }
 
-                return Ok(Bytes::from(buf));
+                return Ok((Bytes::from(buf), false));
             }
             (_, Event::Empty(e)) => {
-                // Self-closing first child
                 let mut buf = Vec::new();
                 buf.extend_from_slice(b"<");
                 buf.extend_from_slice(e.name().as_ref());
@@ -491,21 +893,20 @@ fn extract_body_first_child(
                 for attr in e.attributes() {
                     let attr = attr.map_err(|_| SoapFault::sender("Invalid attribute"))?;
                     let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                    if key.starts_with("xmlns:") {
-                        let prefix = key.trim_start_matches("xmlns:").to_string();
-                        own_prefixes.insert(prefix);
+                    if let Some(prefix) = key.strip_prefix("xmlns:") {
+                        own_prefixes.insert(prefix.to_string());
                     } else if key == "xmlns" {
                         own_prefixes.insert(String::new());
                     }
                     attr_buf.extend_from_slice(b" ");
                     attr_buf.extend_from_slice(attr.key.as_ref());
                     attr_buf.extend_from_slice(b"=\"");
-                    attr_buf.extend_from_slice(attr.value.as_ref());
+                    push_attr_value(&mut attr_buf, attr.value.as_ref());
                     attr_buf.extend_from_slice(b"\"");
                 }
 
                 for (prefix, uri) in envelope_ns_bindings {
-                    if !own_prefixes.contains(prefix.as_str()) {
+                    if own_prefixes.insert(prefix.clone()) {
                         if prefix.is_empty() {
                             buf.extend_from_slice(b" xmlns=\"");
                         } else {
@@ -513,17 +914,17 @@ fn extract_body_first_child(
                             buf.extend_from_slice(prefix.as_bytes());
                             buf.extend_from_slice(b"=\"");
                         }
-                        buf.extend_from_slice(uri.as_bytes());
+                        push_attr_value(&mut buf, uri.as_bytes());
                         buf.extend_from_slice(b"\"");
                     }
                 }
                 buf.extend_from_slice(&attr_buf);
                 buf.extend_from_slice(b"/>");
-                return Ok(Bytes::from(buf));
+                return Ok((Bytes::from(buf), false));
             }
             (_, Event::End(_)) => {
-                // End of Body with no children
-                return Err(SoapFault::sender("Missing Body"));
+                // Empty <Body></Body> — valid per SOAP 1.1 §4.3 & SOAP 1.2 Part 1 §5.3
+                return Ok((Bytes::new(), true));
             }
             _ => {}
         }
@@ -539,6 +940,11 @@ fn skip_to_end(reader: &mut quick_xml::NsReader<&[u8]>, _tag: &[u8]) -> Result<(
             .map_err(|e| SoapFault::sender(format!("XML parse error: {e}")))?
         {
             (_, Event::Eof) => return Err(SoapFault::sender("Unexpected EOF")),
+            (_, Event::DocType(_)) | (_, Event::PI(_)) => {
+                return Err(SoapFault::sender(
+                    "DTD/Processing Instructions are forbidden in SOAP messages",
+                ));
+            }
             (_, Event::Start(_)) => depth += 1,
             (_, Event::End(_)) => {
                 depth -= 1;

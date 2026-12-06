@@ -1,23 +1,23 @@
 // WS-Security UsernameToken parsing and verification
 use crate::fault::SoapFault;
 use crate::wssec::nonce_cache::RotatingNonceCache;
-use crate::wssec::timestamp::{check_freshness, parse_created};
+use crate::wssec::timestamp::{check_freshness, parse_created, validate_security_timestamp};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::NsReader;
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
-// WS-Security namespaces
-const WSSE_NS: &str =
-    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
-const WSU_NS: &str =
-    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
+// WS-Security namespaces and URIs
+const WSSE_NS: &[u8] =
+    b"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
+const WSU_NS: &[u8] =
+    b"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
 const PASSWORD_DIGEST_TYPE: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest";
 const PASSWORD_TEXT_TYPE: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText";
+const BASE64_ENCODING_TYPE: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary";
 
 /// The type of password in a UsernameToken.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,34 +36,35 @@ pub struct UsernameToken {
     pub created: Option<String>,
 }
 
+/// Decode a Base64-encoded WS-Security Nonce to raw bytes.
+fn decode_nonce_base64(nonce_b64: &str) -> Result<Vec<u8>, SoapFault> {
+    let trimmed = nonce_b64.trim();
+    if trimmed.is_empty() {
+        return Err(SoapFault::wsse(
+            "InvalidSecurityToken",
+            "Empty WS-Security Nonce",
+        ));
+    }
+    let padded = add_base64_padding(trimmed);
+    BASE64
+        .decode(padded.as_str())
+        .map_err(|e| SoapFault::wsse("InvalidSecurityToken", format!("Invalid nonce encoding: {e}")))
+}
+
 /// Compute PasswordDigest per OASIS WS-Security UsernameToken Profile 1.1 spec:
 /// `digest = Base64( SHA-1( Base64Decode(Nonce) ++ Created_UTF8 ++ Password_UTF8 ) )`
-///
-/// # Arguments
-/// - `nonce_b64`: the **base64-encoded** nonce string (as it appears in the XML `<wsse:Nonce>` element).
-///   This function decodes it internally. Passing raw nonce bytes (not base64-encoded) will produce
-///   an incorrect digest.
-/// - `created`: the ISO 8601 Created timestamp string (e.g. `"2024-01-01T00:00:00.000Z"`).
-/// - `password`: the plaintext password.
-///
-/// Returns `Err(SoapFault)` if `nonce_b64` is not valid base64.
-///
-/// # Note
-/// This function is part of soap-server's internal WS-Security implementation.
-/// It is exported for testing convenience but is not intended as a stable public API.
-/// Prefer using [`validate_username_token`] for full token validation.
 #[doc(hidden)]
 pub fn compute_digest(nonce_b64: &str, created: &str, password: &str) -> Result<String, SoapFault> {
-    // Add padding if needed for base64 decoding
-    let padded = add_base64_padding(nonce_b64);
-    let nonce_bytes = BASE64
-        .decode(padded.as_str())
-        .map_err(|e| SoapFault::sender(format!("Invalid nonce encoding: {e}")))?;
+    let nonce_bytes = decode_nonce_base64(nonce_b64)?;
+    Ok(compute_digest_from_bytes(&nonce_bytes, created, password))
+}
+
+fn compute_digest_from_bytes(nonce_bytes: &[u8], created: &str, password: &str) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(&nonce_bytes);
+    hasher.update(nonce_bytes);
     hasher.update(created.as_bytes());
     hasher.update(password.as_bytes());
-    Ok(BASE64.encode(hasher.finalize()))
+    BASE64.encode(hasher.finalize())
 }
 
 /// Add base64 padding `=` chars if missing.
@@ -78,137 +79,199 @@ fn add_base64_padding(s: &str) -> String {
 }
 
 /// Parse a WS-Security UsernameToken from XML bytes (the wsse:Security header content).
+///
+/// Uses a namespace-scoped [`NsReader`], properly unescapes XML entities/attributes,
+/// preserves CDATA and multi-chunk text, defaults `Password/@Type` to `PasswordText`
+/// per OASIS WS-Security UsernameToken Profile 1.0/1.1 §3.1, and validates
+/// `Nonce/@EncodingType` (default `#Base64Binary`).
 pub fn parse_username_token(xml_bytes: &[u8]) -> Result<UsernameToken, SoapFault> {
-    let mut reader = Reader::from_reader(xml_bytes);
-    reader.config_mut().trim_text(true);
+    let mut reader = NsReader::from_reader(xml_bytes);
 
     let mut username: Option<String> = None;
     let mut password: Option<String> = None;
-    let mut password_type = PasswordType::Digest;
+    // Per OASIS WS-Security UsernameToken Profile 1.0/1.1 §3.1, default Type is #PasswordText.
+    let mut password_type = PasswordType::Text;
     let mut nonce: Option<String> = None;
     let mut created: Option<String> = None;
 
-    // Track namespace prefix -> URI mappings (global across the document)
-    let mut ns_map: HashMap<String, String> = HashMap::new();
-
     let mut in_username_token = false;
-    let mut in_username_elem = false;
-    let mut in_password_elem = false;
-    let mut in_nonce_elem = false;
-    let mut in_created_elem = false;
+    let mut depth_in_token = 0usize;
+    let mut active_field: Option<&'static str> = None;
+    let mut active_buf = String::new();
     let mut found_token = false;
 
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                // Update ns_map from xmlns attributes on this element
-                collect_ns_attrs(e.attributes(), &mut ns_map);
+        match reader
+            .read_resolved_event()
+            .map_err(|e| SoapFault::wsse("InvalidSecurity", format!("WS-Security XML parse error: {e}")))?
+        {
+            (_, Event::Eof) => break,
+            (resolved_ns, Event::Start(e)) => {
+                let ns = match resolved_ns {
+                    quick_xml::name::ResolveResult::Bound(n) => Some(n.0),
+                    _ => None,
+                };
+                let local = e.local_name();
 
-                let name = e.name();
-                let (prefix, local) = split_name(name.as_ref());
-                let ns = resolve_ns(prefix, &ns_map);
-
-                match (local, ns.as_deref()) {
-                    ("UsernameToken", Some(WSSE_NS)) => {
-                        in_username_token = true;
-                        found_token = true;
-                    }
-                    ("Username", Some(WSSE_NS)) if in_username_token => {
-                        in_username_elem = true;
-                    }
-                    ("Password", Some(WSSE_NS)) if in_username_token => {
-                        in_password_elem = true;
-                        // Read the Type attribute
-                        for attr in e.attributes().flatten() {
-                            let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                            if key == "Type" {
-                                let val = String::from_utf8_lossy(&attr.value).to_string();
-                                password_type = if val == PASSWORD_DIGEST_TYPE {
-                                    PasswordType::Digest
-                                } else if val == PASSWORD_TEXT_TYPE {
-                                    PasswordType::Text
-                                } else {
-                                    PasswordType::Digest
-                                };
+                if !in_username_token && ns == Some(WSSE_NS) && local.as_ref() == b"UsernameToken" {
+                    in_username_token = true;
+                    depth_in_token = 1;
+                    found_token = true;
+                } else if in_username_token {
+                    depth_in_token += 1;
+                    if depth_in_token == 2 {
+                        match (local.as_ref(), ns) {
+                            (b"Username", Some(WSSE_NS)) => {
+                                active_field = Some("Username");
+                                active_buf.clear();
                             }
+                            (b"Password", Some(WSSE_NS)) => {
+                                active_field = Some("Password");
+                                active_buf.clear();
+                                for attr in e.attributes() {
+                                    let attr = attr.map_err(|_| {
+                                        SoapFault::wsse(
+                                            "InvalidSecurityToken",
+                                            "Invalid attribute on wsse:Password",
+                                        )
+                                    })?;
+                                    if attr.key.as_ref() == b"Type" {
+                                        let val = attr.unescape_value().map_err(|_| {
+                                            SoapFault::wsse(
+                                                "InvalidSecurityToken",
+                                                "Invalid Type attribute on wsse:Password",
+                                            )
+                                        })?;
+                                        password_type = if val.as_ref() == PASSWORD_DIGEST_TYPE {
+                                            PasswordType::Digest
+                                        } else if val.as_ref() == PASSWORD_TEXT_TYPE {
+                                            PasswordType::Text
+                                        } else {
+                                            return Err(SoapFault::wsse(
+                                                "UnsupportedSecurityToken",
+                                                format!("Unsupported Password Type: '{val}'"),
+                                            ));
+                                        };
+                                    }
+                                }
+                            }
+                            (b"Nonce", Some(WSSE_NS)) => {
+                                active_field = Some("Nonce");
+                                active_buf.clear();
+                                for attr in e.attributes() {
+                                    let attr = attr.map_err(|_| {
+                                        SoapFault::wsse(
+                                            "InvalidSecurityToken",
+                                            "Invalid attribute on wsse:Nonce",
+                                        )
+                                    })?;
+                                    if attr.key.as_ref() == b"EncodingType" {
+                                        let val = attr.unescape_value().map_err(|_| {
+                                            SoapFault::wsse(
+                                                "InvalidSecurityToken",
+                                                "Invalid EncodingType attribute on wsse:Nonce",
+                                            )
+                                        })?;
+                                        if val.as_ref() != BASE64_ENCODING_TYPE {
+                                            return Err(SoapFault::wsse(
+                                                "UnsupportedSecurityToken",
+                                                format!(
+                                                    "Unsupported Nonce EncodingType: '{val}'"
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            (b"Created", Some(WSU_NS)) => {
+                                active_field = Some("Created");
+                                active_buf.clear();
+                            }
+                            _ => {}
                         }
                     }
-                    ("Nonce", Some(WSSE_NS)) if in_username_token => {
-                        in_nonce_elem = true;
-                    }
-                    ("Created", Some(WSU_NS)) if in_username_token => {
-                        in_created_elem = true;
-                    }
-                    _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) => {
-                collect_ns_attrs(e.attributes(), &mut ns_map);
-                let name = e.name();
-                let (prefix, local) = split_name(name.as_ref());
-                let ns = resolve_ns(prefix, &ns_map);
-                if local == "UsernameToken" && ns.as_deref() == Some(WSSE_NS) {
+            (resolved_ns, Event::Empty(e)) => {
+                let ns = match resolved_ns {
+                    quick_xml::name::ResolveResult::Bound(n) => Some(n.0),
+                    _ => None,
+                };
+                let local = e.local_name();
+                if !in_username_token && ns == Some(WSSE_NS) && local.as_ref() == b"UsernameToken" {
                     found_token = true;
+                } else if in_username_token && depth_in_token == 1 {
+                    match (local.as_ref(), ns) {
+                        (b"Username", Some(WSSE_NS)) => username = Some(String::new()),
+                        (b"Password", Some(WSSE_NS)) => password = Some(String::new()),
+                        (b"Nonce", Some(WSSE_NS)) => nonce = Some(String::new()),
+                        (b"Created", Some(WSU_NS)) => created = Some(String::new()),
+                        _ => {}
+                    }
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                let text = String::from_utf8_lossy(e.as_ref()).to_string();
-                if in_username_elem {
-                    username = Some(text);
-                    in_username_elem = false;
-                } else if in_password_elem {
-                    password = Some(text);
-                    in_password_elem = false;
-                } else if in_nonce_elem {
-                    nonce = Some(text);
-                    in_nonce_elem = false;
-                } else if in_created_elem {
-                    created = Some(text);
-                    in_created_elem = false;
+            (_, Event::Text(t)) if active_field.is_some() => {
+                let text = std::str::from_utf8(t.as_ref()).map_err(|_| {
+                    SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in WS-Security text")
+                })?;
+                active_buf.push_str(text);
+            }
+            (_, Event::GeneralRef(r)) if active_field.is_some() => {
+                if let Some(ch) = r.resolve_char_ref().map_err(|e| {
+                    SoapFault::wsse("InvalidSecurity", format!("Invalid char reference: {e}"))
+                })? {
+                    active_buf.push(ch);
+                } else {
+                    let name = std::str::from_utf8(r.as_ref()).map_err(|_| {
+                        SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in entity reference")
+                    })?;
+                    let resolved = quick_xml::escape::resolve_xml_entity(name).ok_or_else(|| {
+                        SoapFault::wsse(
+                            "InvalidSecurity",
+                            format!("Unknown XML entity reference: &{name};"),
+                        )
+                    })?;
+                    active_buf.push_str(resolved);
                 }
             }
-            Ok(Event::End(ref e)) => {
-                let name = e.name();
-                let (_, local) = split_name(name.as_ref());
-                match local {
-                    "UsernameToken" => {
-                        in_username_token = false;
-                    }
-                    "Username" => {
-                        in_username_elem = false;
-                    }
-                    "Password" => {
-                        in_password_elem = false;
-                    }
-                    "Nonce" => {
-                        in_nonce_elem = false;
-                    }
-                    "Created" => {
-                        in_created_elem = false;
-                    }
-                    _ => {}
-                }
+            (_, Event::CData(c)) if active_field.is_some() => {
+                let s = std::str::from_utf8(c.as_ref()).map_err(|_| {
+                    SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in CDATA")
+                })?;
+                active_buf.push_str(s);
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(SoapFault::sender(format!(
-                    "WS-Security XML parse error: {e}"
-                )));
+            (_, Event::End(_)) if in_username_token => {
+                if depth_in_token == 2 {
+                    if let Some(field) = active_field.take() {
+                        match field {
+                            "Username" => username = Some(active_buf.trim().to_string()),
+                            // Preserve password characters verbatim (don't strip leading/trailing spaces in passwords)
+                            "Password" => password = Some(active_buf.clone()),
+                            "Nonce" => nonce = Some(active_buf.trim().to_string()),
+                            "Created" => created = Some(active_buf.trim().to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                depth_in_token -= 1;
+                if depth_in_token == 0 {
+                    in_username_token = false;
+                }
             }
             _ => {}
         }
-        buf.clear();
     }
 
     if !found_token {
-        return Err(SoapFault::sender("Missing UsernameToken"));
+        return Err(SoapFault::wsse("InvalidSecurity", "Missing UsernameToken"));
     }
 
-    let username =
-        username.ok_or_else(|| SoapFault::sender("Missing Username in UsernameToken"))?;
-    let password =
-        password.ok_or_else(|| SoapFault::sender("Missing Password in UsernameToken"))?;
+    let username = username.ok_or_else(|| {
+        SoapFault::wsse("InvalidSecurityToken", "Missing Username in UsernameToken")
+    })?;
+    let password = password.ok_or_else(|| {
+        SoapFault::wsse("InvalidSecurityToken", "Missing Password in UsernameToken")
+    })?;
 
     Ok(UsernameToken {
         username,
@@ -219,28 +282,9 @@ pub fn parse_username_token(xml_bytes: &[u8]) -> Result<UsernameToken, SoapFault
     })
 }
 
-/// Validate a WS-Security UsernameToken from a raw `<wsse:Security>` XML element.
+/// Validate a WS-Security `<wsse:Security>` header (`<wsu:Timestamp>` + `<wsse:UsernameToken>`).
 ///
-/// Returns the authenticated username on success, or a [`SoapFault`] on failure.
-///
-/// # Arguments
-/// - `security_bytes`: raw XML bytes of the `<wsse:Security>` header child element.
-/// - `get_password`: closure mapping a username to its stored plaintext password,
-///   or `None` if the user is unknown. Called with the username from the token.
-/// - `nonce_cache`: replay-detection cache. Takes `&mut self` — the caller must hold
-///   an exclusive lock (e.g. via `tokio::sync::Mutex`) when calling this in an async
-///   context. See [`RotatingNonceCache`] for thread-safety guidance.
-/// - `tolerance_secs`: maximum age in seconds for the `<wsu:Created>` timestamp.
-///   Requests older than this are rejected as expired.
-/// - `now`: current UTC time, used for timestamp freshness checks. Pass `Utc::now()`
-///   in production; inject a fixed value in tests.
-///
-/// # Validation steps
-/// 1. Parse the `<wsse:UsernameToken>` from `security_bytes`.
-/// 2. Look up the stored password via `get_password`.
-/// 3. Verify the password (PasswordDigest or PasswordText).
-/// 4. Check that `<wsu:Created>` is within `tolerance_secs` of `now`.
-/// 5. Check the nonce for replay via `nonce_cache`.
+/// Returns the authenticated username on success, or a WS-Security [`SoapFault`] on failure.
 pub fn validate_username_token(
     security_bytes: &[u8],
     get_password: &dyn Fn(&str) -> Option<String>,
@@ -248,95 +292,81 @@ pub fn validate_username_token(
     tolerance_secs: i64,
     now: DateTime<Utc>,
 ) -> Result<String, SoapFault> {
+    // Step 1: Validate any <wsu:Timestamp> element present in <wsse:Security> (WS-Security Core §10).
+    let wsu_timestamp = validate_security_timestamp(security_bytes, now, tolerance_secs)?;
+
+    // Step 2: Parse <wsse:UsernameToken>.
     let token = parse_username_token(security_bytes)?;
 
-    // Normalize unknown-user to the same generic fault as a wrong password so
-    // that callers cannot enumerate valid usernames from the fault reason (Finding #12).
-    let stored_password =
-        get_password(&token.username).ok_or_else(|| SoapFault::sender("Authentication failed"))?;
+    // Step 3: Look up stored password. To mitigate username-enumeration timing side-channels,
+    // perform the same digest/comparison work with a dummy password when the user does not exist.
+    let lookup = get_password(&token.username);
+    let user_exists = lookup.is_some();
+    let stored_password = lookup.unwrap_or_else(|| "__soap_server_dummy_password__".to_string());
 
-    // Verify password
+    // Decode nonce once if present so replay detection operates on canonical raw bytes.
+    let decoded_nonce = match token.nonce.as_deref() {
+        Some(n) => Some(decode_nonce_base64(n)?),
+        None => None,
+    };
+
+    // Step 4: Verify password and timestamp freshness.
     match token.password_type {
         PasswordType::Digest => {
-            let nonce = token
-                .nonce
-                .as_deref()
-                .ok_or_else(|| SoapFault::sender("Missing Nonce for PasswordDigest"))?;
-            let created = token
-                .created
-                .as_deref()
-                .ok_or_else(|| SoapFault::sender("Missing Created for PasswordDigest"))?;
-            let expected = compute_digest(nonce, created, &stored_password)?;
-            // Use constant-time comparison to avoid timing side-channels (Finding #9).
-            if expected
+            let nonce_bytes = decoded_nonce.as_deref().ok_or_else(|| {
+                SoapFault::wsse("InvalidSecurityToken", "Missing Nonce for PasswordDigest")
+            })?;
+            let created = token.created.as_deref().ok_or_else(|| {
+                SoapFault::wsse("InvalidSecurityToken", "Missing Created for PasswordDigest")
+            })?;
+            let expected = compute_digest_from_bytes(nonce_bytes, created, &stored_password);
+            let pw_match = expected
                 .as_bytes()
                 .ct_eq(token.password.as_bytes())
                 .unwrap_u8()
-                == 0
-            {
-                return Err(SoapFault::sender("Authentication failed"));
+                == 1;
+            if !user_exists || !pw_match {
+                return Err(SoapFault::wsse(
+                    "FailedAuthentication",
+                    "Authentication failed",
+                ));
             }
-            // Require freshness for Digest tokens (Created was already required above).
             let created_dt = parse_created(created)?;
             check_freshness(now, created_dt, tolerance_secs)?;
         }
         PasswordType::Text => {
-            // Require Created timestamp for PasswordText (Finding #9).
-            let created_str = token
-                .created
-                .as_deref()
-                .ok_or_else(|| SoapFault::sender("Missing Created for PasswordText"))?;
-            let created_dt = parse_created(created_str)?;
-            check_freshness(now, created_dt, tolerance_secs)?;
+            // Accept either <wsu:Created> on UsernameToken or a validated <wsu:Timestamp> header.
+            if let Some(created_str) = token.created.as_deref() {
+                let created_dt = parse_created(created_str)?;
+                check_freshness(now, created_dt, tolerance_secs)?;
+            } else if wsu_timestamp.is_none() {
+                return Err(SoapFault::wsse(
+                    "InvalidSecurityToken",
+                    "Missing Created for PasswordText",
+                ));
+            }
 
-            // Plain string equality is fine for text passwords; constant-time
-            // comparison would also be acceptable but offers negligible benefit
-            // given that text passwords are inherently weak without TLS.
-            if token.password != stored_password {
-                return Err(SoapFault::sender("Authentication failed"));
+            let pw_match = token
+                .password
+                .as_bytes()
+                .ct_eq(stored_password.as_bytes())
+                .unwrap_u8()
+                == 1;
+            if !user_exists || !pw_match {
+                return Err(SoapFault::wsse(
+                    "FailedAuthentication",
+                    "Authentication failed",
+                ));
             }
         }
     }
 
-    // Check nonce for replay
-    if let Some(nonce) = &token.nonce {
-        nonce_cache.check_and_insert(nonce)?;
+    // Step 5: Check canonical decoded nonce bytes for replay.
+    if let Some(nonce_bytes) = decoded_nonce.as_deref() {
+        nonce_cache.check_and_insert_bytes(nonce_bytes)?;
     }
 
     Ok(token.username)
-}
-
-/// Collect namespace prefix -> URI bindings from element attributes.
-fn collect_ns_attrs(
-    attrs: quick_xml::events::attributes::Attributes<'_>,
-    ns_map: &mut HashMap<String, String>,
-) {
-    for attr in attrs.flatten() {
-        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-        let val = String::from_utf8_lossy(&attr.value).to_string();
-        if let Some(prefix) = key.strip_prefix("xmlns:") {
-            ns_map.insert(prefix.to_string(), val);
-        } else if key == "xmlns" {
-            ns_map.insert(String::new(), val);
-        }
-    }
-}
-
-/// Split a qualified element name into (prefix, local_name).
-fn split_name(name: &[u8]) -> (Option<&str>, &str) {
-    let s = std::str::from_utf8(name).unwrap_or("");
-    match s.find(':') {
-        Some(pos) => (Some(&s[..pos]), &s[pos + 1..]),
-        None => (None, s),
-    }
-}
-
-/// Resolve a namespace prefix to its URI using the ns_map.
-fn resolve_ns(prefix: Option<&str>, ns_map: &HashMap<String, String>) -> Option<String> {
-    match prefix {
-        Some(p) => ns_map.get(p).cloned(),
-        None => ns_map.get("").cloned(),
-    }
 }
 
 #[cfg(test)]
