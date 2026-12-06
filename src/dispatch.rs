@@ -6,7 +6,7 @@ use crate::handler::SoapHandler;
 use crate::qname::QName;
 use crate::wsdl::definitions::BindingStyle;
 use crate::wsdl::resolver::ResolvedWsdl;
-use crate::xsd::types::{ComplexContent, TypeRegistry};
+use crate::xsd::types::TypeRegistry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -399,136 +399,18 @@ pub fn route_optional<'a>(
     Err(SoapFault::action_not_supported(&label))
 }
 
-/// XSD-11: Structural validation of the request body against the operation's input type.
+/// XSD-11: Recursive structural and lexical validation of the request body against the
+/// operation's input type.
 ///
-/// Parses `body_bytes` as XML and checks that all elements with `min_occurs > 0` in the
-/// resolved ComplexType are present as children of the root element.
-///
-/// Returns `Ok(())` if:
-/// - `input_type` is `None` (no type information — skip validation)
-/// - `input_type` is `Some(qname)` but `qname` is not in the registry (unknown type — skip)
-/// - All required elements are present
-///
-/// Returns `Err(SoapFault::sender(...))` if a required child element is missing.
+/// Delegates to [`crate::xsd::validator::validate_request_body`], checking cardinality
+/// (`minOccurs`/`maxOccurs`), sequence ordering, `xsi:nil`/`nillable`, attributes,
+/// recursive child types, simpleType facets, and built-in XSD 1.0 lexical types.
 pub fn validate_request(
     body_bytes: &[u8],
     type_registry: &TypeRegistry,
     input_type: Option<&QName>,
 ) -> Result<(), SoapFault> {
-    let Some(qname) = input_type else {
-        return Ok(());
-    };
-
-    let Some(xsd_type) = type_registry.lookup(qname) else {
-        return Ok(()); // Unknown type — skip validation (not an error)
-    };
-
-    // Extract required element names from the ComplexType.
-    let required_names = collect_required_element_names(xsd_type);
-    if required_names.is_empty() {
-        return Ok(());
-    }
-
-    // Parse body_bytes and collect the local names of direct children of the root element.
-    let present_children = parse_child_element_names(body_bytes)
-        .map_err(|e| SoapFault::sender(format!("Schema validation failed: malformed XML: {e}")))?;
-
-    for required in &required_names {
-        if !present_children.contains(required) {
-            return Err(SoapFault::sender(format!(
-                "Schema validation failed: required element '{required}' is missing"
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Collect local names of elements with min_occurs > 0 from the top-level content model.
-fn collect_required_element_names(xsd_type: &crate::xsd::types::XsdType) -> Vec<String> {
-    use crate::xsd::types::XsdType;
-    match xsd_type {
-        XsdType::Complex(ct) => collect_required_from_content(&ct.content),
-        XsdType::Simple(_) => vec![],
-    }
-}
-
-fn collect_required_from_content(content: &ComplexContent) -> Vec<String> {
-    let elements = match content {
-        ComplexContent::Sequence(els) | ComplexContent::All(els) => els,
-        // xs:choice: individual children are NOT independently required — the choice
-        // as a whole may be required (minOccurs > 0 on the choice group itself), but
-        // a valid request only provides ONE branch. Returning an empty required list
-        // prevents the validator from demanding all branches simultaneously.
-        ComplexContent::Choice(_) => return vec![],
-        ComplexContent::ComplexExtension { content, .. } => {
-            return collect_required_from_content(content)
-        }
-        ComplexContent::ComplexRestriction { content, .. } => {
-            return collect_required_from_content(content)
-        }
-        ComplexContent::Empty | ComplexContent::SimpleContent(_) => return vec![],
-    };
-
-    elements
-        .iter()
-        .filter_map(|el| {
-            // Skip synthetic xs:any wildcard markers ("__any__") — never demand a literal <__any__>.
-            if el.min_occurs > 0 && el.name.as_deref() != Some("__any__") {
-                el.name.clone()
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Use quick-xml to parse body_bytes and return the local names of direct children
-/// of the root element (one level deep).
-fn parse_child_element_names(body_bytes: &[u8]) -> Result<HashSet<String>, String> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
-    let mut reader = Reader::from_reader(body_bytes);
-    reader.config_mut().trim_text(true);
-
-    let mut depth: u32 = 0;
-    let mut children: HashSet<String> = HashSet::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                if depth == 2 {
-                    // Direct child of root element
-                    let local_name = e.local_name();
-                    let name = std::str::from_utf8(local_name.as_ref())
-                        .map_err(|e| e.to_string())?
-                        .to_string();
-                    children.insert(name);
-                }
-            }
-            Ok(Event::Empty(e)) if depth == 1 => {
-                // Self-closing direct child of root
-                let local_name = e.local_name();
-                let name = std::str::from_utf8(local_name.as_ref())
-                    .map_err(|e| e.to_string())?
-                    .to_string();
-                children.insert(name);
-            }
-            Ok(Event::End(_)) => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(e.to_string()),
-            _ => {}
-        }
-    }
-
-    Ok(children)
+    crate::xsd::validator::validate_request_body(body_bytes, type_registry, input_type)
 }
 
 #[cfg(test)]
