@@ -101,6 +101,10 @@ fn xmllint_available() -> bool {
 /// Validate `xml` bytes against the given XSD file via `xmllint --noout --schema`.
 fn assert_valid_against_xsd(xml: &[u8], xsd_rel_path: &str, label: &str) {
     if !xmllint_available() {
+        assert!(
+            std::env::var("REQUIRE_XMLLINT").is_err(),
+            "REQUIRE_XMLLINT is set but `xmllint` is not installed on PATH"
+        );
         return;
     }
     let xsd_path = manifest_dir().join(xsd_rel_path);
