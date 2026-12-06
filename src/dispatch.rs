@@ -25,6 +25,8 @@ pub struct DispatchEntry {
     /// this is the named type QName rather than the element QName.
     /// `None` means genuinely no schema is expected (empty/omitted input) — validation passes.
     pub validation_type: Option<QName>,
+    /// True if the WSDL operation is one-way (`<wsdl:output>` absent) — HTTP 202 Accepted.
+    pub is_one_way: bool,
 }
 
 impl std::fmt::Debug for DispatchEntry {
@@ -130,8 +132,12 @@ fn collect_ops_for_service(
         for port in &service.ports {
             let binding_local = &port.binding.local_name;
             if let Some(binding) = resolved.definition.bindings.get(binding_local) {
-                let style = binding.soap_binding.style.clone();
                 for binding_op in &binding.operations {
+                    // Per WSDL 1.1 §3.4, <soap:operation style="..."> overrides <soap:binding style="...">.
+                    let style = binding_op
+                        .style
+                        .clone()
+                        .unwrap_or_else(|| binding.soap_binding.style.clone());
                     let rpc_ns = if style == BindingStyle::Rpc {
                         binding_op
                             .input
@@ -145,7 +151,7 @@ fn collect_ops_for_service(
                     all_binding_ops.push((
                         binding_op.name.clone(),
                         binding_op.soap_action.clone(),
-                        style.clone(),
+                        style,
                         rpc_ns,
                     ));
                 }
@@ -156,8 +162,11 @@ fn collect_ops_for_service(
     // If no services defined (and collecting for all), fall back to all bindings directly.
     if all_binding_ops.is_empty() && service_name.is_none() {
         for binding in resolved.definition.bindings.values() {
-            let style = binding.soap_binding.style.clone();
             for binding_op in &binding.operations {
+                let style = binding_op
+                    .style
+                    .clone()
+                    .unwrap_or_else(|| binding.soap_binding.style.clone());
                 let rpc_ns = if style == BindingStyle::Rpc {
                     binding_op
                         .input
@@ -171,7 +180,7 @@ fn collect_ops_for_service(
                 all_binding_ops.push((
                     binding_op.name.clone(),
                     binding_op.soap_action.clone(),
-                    style.clone(),
+                    style,
                     rpc_ns,
                 ));
             }
@@ -265,17 +274,21 @@ fn build_dispatch_table_from_ops(
             (elem_qname, val_type)
         };
 
+        let is_one_way = is_operation_one_way(resolved, &op_name);
+
         let entry_for_element = DispatchEntry {
             handler: handler.clone(),
             auth_required,
             input_type: input_type.clone(),
             validation_type: validation_type.clone(),
+            is_one_way,
         };
         let entry_for_action = DispatchEntry {
             handler,
             auth_required,
             input_type,
             validation_type,
+            is_one_way,
         };
 
         // Index by input element QName.
@@ -328,6 +341,18 @@ fn resolve_input_element(resolved: &ResolvedWsdl, op_name: &str) -> Option<QName
     None
 }
 
+/// Check whether a WSDL operation is one-way (no `<wsdl:output>` element).
+fn is_operation_one_way(resolved: &ResolvedWsdl, op_name: &str) -> bool {
+    for port_type in resolved.definition.port_types.values() {
+        for op in &port_type.operations {
+            if op.name == op_name {
+                return op.output.is_none();
+            }
+        }
+    }
+    false
+}
+
 /// Route an incoming request to its handler.
 ///
 /// Tries `by_element` lookup first (document/literal dispatch by body first-child QName).
@@ -338,23 +363,40 @@ pub fn route<'a>(
     body_first_child_qname: &QName,
     soap_action: Option<&str>,
 ) -> Result<&'a DispatchEntry, SoapFault> {
-    // Primary: by element QName.
-    if let Some(entry) = table.by_element.get(body_first_child_qname) {
-        return Ok(entry);
-    }
+    route_optional(table, Some(body_first_child_qname), soap_action)
+}
 
-    // Fallback: by SOAPAction header.
-    if let Some(action) = soap_action {
-        if let Some(entry) = table.by_action.get(action) {
+/// Route an incoming request when the SOAP Body may be empty (`None`).
+///
+/// Supports empty-body document/literal requests routed via `SOAPAction` (SOAP 1.1)
+/// or the `Content-Type` `action` parameter (SOAP 1.2).
+pub fn route_optional<'a>(
+    table: &'a DispatchTable,
+    body_first_child_qname: Option<&QName>,
+    soap_action: Option<&str>,
+) -> Result<&'a DispatchEntry, SoapFault> {
+    // Primary: by element QName when body has a child element.
+    if let Some(qname) = body_first_child_qname {
+        if let Some(entry) = table.by_element.get(qname) {
             return Ok(entry);
         }
     }
 
-    Err(SoapFault::action_not_supported(
-        &body_first_child_qname.to_string(),
-    ))
-    // Note: default_handler is not reachable via route() — it is used at build_dispatch_table()
-    // time to fill entries for unregistered operations, so by dispatch time all entries exist.
+    // Fallback: by SOAPAction / SOAP 1.2 action parameter.
+    if let Some(action) = soap_action {
+        if !action.is_empty() {
+            if let Some(entry) = table.by_action.get(action) {
+                return Ok(entry);
+            }
+        }
+    }
+
+    let label = body_first_child_qname
+        .map(|q| q.to_string())
+        .or_else(|| soap_action.map(|a| a.to_string()))
+        .unwrap_or_else(|| "<empty body>".to_string());
+
+    Err(SoapFault::action_not_supported(&label))
 }
 
 /// XSD-11: Structural validation of the request body against the operation's input type.
@@ -431,7 +473,8 @@ fn collect_required_from_content(content: &ComplexContent) -> Vec<String> {
     elements
         .iter()
         .filter_map(|el| {
-            if el.min_occurs > 0 {
+            // Skip synthetic xs:any wildcard markers ("__any__") — never demand a literal <__any__>.
+            if el.min_occurs > 0 && el.name.as_deref() != Some("__any__") {
                 el.name.clone()
             } else {
                 None
@@ -561,11 +604,13 @@ mod tests {
         let binding_op = BindingOperation {
             name: op_name.to_string(),
             soap_action: soap_action.to_string(),
+            style: None,
             input: BindingMessage {
                 body: SoapBody {
                     use_attr: UseStyle::Literal,
                     namespace: None,
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -574,6 +619,7 @@ mod tests {
                     use_attr: UseStyle::Literal,
                     namespace: None,
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -901,11 +947,13 @@ mod tests {
         let binding_op = BindingOperation {
             name: op_name.to_string(),
             soap_action: soap_action.to_string(),
+            style: None,
             input: BindingMessage {
                 body: SoapBody {
                     use_attr: UseStyle::Encoded,
                     namespace: rpc_namespace.map(|s| s.to_string()),
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -914,6 +962,7 @@ mod tests {
                     use_attr: UseStyle::Encoded,
                     namespace: rpc_namespace.map(|s| s.to_string()),
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -1030,11 +1079,13 @@ mod tests {
             operations: vec![BindingOperation {
                 name: "OpA".to_string(),
                 soap_action: "urn:OpA".to_string(),
+                style: None,
                 input: BindingMessage {
                     body: SoapBody {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1043,6 +1094,7 @@ mod tests {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1059,11 +1111,13 @@ mod tests {
             operations: vec![BindingOperation {
                 name: "OpB".to_string(),
                 soap_action: "urn:OpB".to_string(),
+                style: None,
                 input: BindingMessage {
                     body: SoapBody {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1072,6 +1126,7 @@ mod tests {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },

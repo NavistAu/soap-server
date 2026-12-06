@@ -4,8 +4,8 @@
 use crate::qname::QName;
 use crate::wsdl::definitions::WsdlDefinition;
 use crate::wsdl::parser::{parse_wsdl, WsdlError};
-use crate::xsd::parser::{parse_schema, SchemaError};
-use crate::xsd::resolver::{resolve_schema, SchemaLoader};
+use crate::xsd::parser::{parse_schema, RawSchema, SchemaError};
+use crate::xsd::resolver::{resolve_schemas, SchemaLoader};
 use crate::xsd::types::{TypeRegistry, XsdType};
 use std::collections::{HashMap, HashSet};
 
@@ -117,32 +117,31 @@ fn resolve_wsdl_inner(
         wsdl_loader: loader,
     };
 
+    // Parse all inline xs:schema blocks together so cross-schema references between
+    // multiple <xs:schema> blocks in <wsdl:types> resolve in a unified FlatTypeMap.
+    let mut raw_schemas: Vec<RawSchema> = Vec::new();
     for schema_str in &root_def.types.schemas {
         let doc = roxmltree::Document::parse(schema_str)
             .map_err(|e| WsdlError::MalformedXml(format!("inline schema parse error: {e}")))?;
         let raw_schema = parse_schema(doc.root_element())
             .map_err(|e| WsdlError::MalformedXml(format!("inline schema xsd parse error: {e}")))?;
 
-        // Extract element→type mappings from the raw schema BEFORE consuming it in resolve_schema.
-        // For each top-level element:
-        //   - inline anonymous complexType → element QName maps to itself (registered in TypeRegistry)
-        //   - explicit type= reference → element QName maps to the named type QName
         for (elem_qname, xsd_elem) in &raw_schema.elements {
             if xsd_elem.inline_type.is_some() {
-                // Inline type — element QName will be registered in TypeRegistry after resolve_schema.
                 accumulated_element_type_map
                     .entry(elem_qname.clone())
                     .or_insert_with(|| elem_qname.clone());
             } else if let Some(type_ref) = &xsd_elem.type_ref {
-                // Named type reference — validation type is the named type QName.
                 accumulated_element_type_map
                     .entry(elem_qname.clone())
                     .or_insert_with(|| type_ref.clone());
             }
-            // Elements with no type info (empty/any) are left out — no schema expected.
         }
+        raw_schemas.push(raw_schema);
+    }
 
-        let partial = resolve_schema(raw_schema, &schema_loader, already_loaded_schemas)
+    if !raw_schemas.is_empty() {
+        let partial = resolve_schemas(raw_schemas, &schema_loader, already_loaded_schemas)
             .map_err(|e| WsdlError::MalformedXml(format!("schema resolution error: {e}")))?;
         for (qname, xsd_type) in partial {
             accumulated_types.entry(qname).or_insert(xsd_type);
