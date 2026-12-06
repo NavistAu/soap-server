@@ -100,3 +100,27 @@ mod tests {
         assert_eq!(escape_attr("it's"), "it&apos;s");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_escape_text_and_attr_xml10_safety() {
+        let c: char = kani::any();
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+
+        let esc_t = escape_text(s);
+        for out in esc_t.chars() {
+            assert!(is_valid_xml10_char(out));
+            assert!(out != '<' && out != '>');
+        }
+
+        let esc_a = escape_attr(s);
+        for out in esc_a.chars() {
+            assert!(is_valid_xml10_char(out));
+            assert!(out != '<' && out != '>' && out != '"');
+        }
+    }
+}
