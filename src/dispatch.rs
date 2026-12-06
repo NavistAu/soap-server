@@ -406,7 +406,7 @@ pub fn route_optional<'a>(
 /// XSD-11: Recursive structural and lexical validation of the request body against the
 /// operation's input type.
 ///
-/// Delegates to [`crate::xsd::validator::validate_request_body`], checking cardinality
+/// Delegates to the internal XSD 1.0 validator, checking cardinality
 /// (`minOccurs`/`maxOccurs`), sequence ordering, `xsi:nil`/`nillable`, attributes,
 /// recursive child types, simpleType facets, and built-in XSD 1.0 lexical types.
 pub fn validate_request(
