@@ -38,8 +38,7 @@ impl HeaderBlock {
     /// Returns `true` if this header explicitly targets the SOAP 1.2 `none` role
     /// (MUST NOT be processed per SOAP 1.2 Part 1 §2.2).
     pub fn is_role_none(&self) -> bool {
-        self.role_or_actor.as_deref()
-            == Some("http://www.w3.org/2003/05/soap-envelope/role/none")
+        self.role_or_actor.as_deref() == Some("http://www.w3.org/2003/05/soap-envelope/role/none")
     }
 }
 
@@ -224,9 +223,7 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
             (resolved_ns, Event::Start(e)) => {
                 let local = e.local_name();
                 if local.as_ref() != b"Envelope" {
-                    return Err(SoapFault::sender(
-                        "Root element must be SOAP Envelope",
-                    ));
+                    return Err(SoapFault::sender("Root element must be SOAP Envelope"));
                 }
                 let ns_bytes = match resolved_ns {
                     quick_xml::name::ResolveResult::Bound(ns) => ns.0.to_vec(),
@@ -315,11 +312,8 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
                     if soap_version == SoapVersion::Soap12 {
                         check_no_soap12_encoding_style(&e, &header_ns_bindings)?;
                     }
-                    header_blocks = collect_header_children(
-                        &mut reader,
-                        &header_ns_bindings,
-                        &soap_version,
-                    )?;
+                    header_blocks =
+                        collect_header_children(&mut reader, &header_ns_bindings, &soap_version)?;
                 } else if is_soap_ns && local.as_ref() == b"Body" {
                     if found_body {
                         return Err(SoapFault::sender("Duplicate SOAP Body element"));
@@ -330,11 +324,8 @@ pub fn parse_envelope(input: &[u8]) -> Result<ParsedEnvelope, SoapFault> {
                     if soap_version == SoapVersion::Soap12 {
                         check_no_soap12_encoding_style(&e, &body_ns_bindings)?;
                     }
-                    let (body_bytes, consumed_body_end) = extract_body_first_child(
-                        &mut reader,
-                        &body_ns_bindings,
-                        &soap_version,
-                    )?;
+                    let (body_bytes, consumed_body_end) =
+                        extract_body_first_child(&mut reader, &body_ns_bindings, &soap_version)?;
                     body_element = Some(body_bytes);
                     if !consumed_body_end {
                         skip_to_end(&mut reader, b"Body")?;

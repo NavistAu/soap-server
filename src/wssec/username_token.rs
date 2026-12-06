@@ -46,9 +46,12 @@ fn decode_nonce_base64(nonce_b64: &str) -> Result<Vec<u8>, SoapFault> {
         ));
     }
     let padded = add_base64_padding(trimmed);
-    BASE64
-        .decode(padded.as_str())
-        .map_err(|e| SoapFault::wsse("InvalidSecurityToken", format!("Invalid nonce encoding: {e}")))
+    BASE64.decode(padded.as_str()).map_err(|e| {
+        SoapFault::wsse(
+            "InvalidSecurityToken",
+            format!("Invalid nonce encoding: {e}"),
+        )
+    })
 }
 
 /// Compute PasswordDigest per OASIS WS-Security UsernameToken Profile 1.1 spec:
@@ -101,10 +104,12 @@ pub fn parse_username_token(xml_bytes: &[u8]) -> Result<UsernameToken, SoapFault
     let mut found_token = false;
 
     loop {
-        match reader
-            .read_resolved_event()
-            .map_err(|e| SoapFault::wsse("InvalidSecurity", format!("WS-Security XML parse error: {e}")))?
-        {
+        match reader.read_resolved_event().map_err(|e| {
+            SoapFault::wsse(
+                "InvalidSecurity",
+                format!("WS-Security XML parse error: {e}"),
+            )
+        })? {
             (_, Event::Eof) => break,
             (resolved_ns, Event::Start(e)) => {
                 let ns = match resolved_ns {
@@ -175,9 +180,7 @@ pub fn parse_username_token(xml_bytes: &[u8]) -> Result<UsernameToken, SoapFault
                                         if val.as_ref() != BASE64_ENCODING_TYPE {
                                             return Err(SoapFault::wsse(
                                                 "UnsupportedSecurityToken",
-                                                format!(
-                                                    "Unsupported Nonce EncodingType: '{val}'"
-                                                ),
+                                                format!("Unsupported Nonce EncodingType: '{val}'"),
                                             ));
                                         }
                                     }
@@ -225,19 +228,19 @@ pub fn parse_username_token(xml_bytes: &[u8]) -> Result<UsernameToken, SoapFault
                     let name = std::str::from_utf8(r.as_ref()).map_err(|_| {
                         SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in entity reference")
                     })?;
-                    let resolved = quick_xml::escape::resolve_xml_entity(name).ok_or_else(|| {
-                        SoapFault::wsse(
-                            "InvalidSecurity",
-                            format!("Unknown XML entity reference: &{name};"),
-                        )
-                    })?;
+                    let resolved =
+                        quick_xml::escape::resolve_xml_entity(name).ok_or_else(|| {
+                            SoapFault::wsse(
+                                "InvalidSecurity",
+                                format!("Unknown XML entity reference: &{name};"),
+                            )
+                        })?;
                     active_buf.push_str(resolved);
                 }
             }
             (_, Event::CData(c)) if active_field.is_some() => {
-                let s = std::str::from_utf8(c.as_ref()).map_err(|_| {
-                    SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in CDATA")
-                })?;
+                let s = std::str::from_utf8(c.as_ref())
+                    .map_err(|_| SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in CDATA"))?;
                 active_buf.push_str(s);
             }
             (_, Event::End(_)) if in_username_token => {

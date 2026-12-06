@@ -263,13 +263,7 @@ fn validate_attributes(
                 }
             }
             if let Some(ref type_ref) = decl.type_ref {
-                validate_simple_qname(
-                    val,
-                    type_ref,
-                    registry,
-                    &format!("@{name}"),
-                    depth + 1,
-                )?;
+                validate_simple_qname(val, type_ref, registry, &format!("@{name}"), depth + 1)?;
             }
         }
     }
@@ -565,7 +559,13 @@ fn apply_whitespace(value: &str, ws: Option<&WhitespaceHandling>) -> String {
         Some(WhitespaceHandling::Preserve) | None => value.to_string(),
         Some(WhitespaceHandling::Replace) => value
             .chars()
-            .map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c })
+            .map(|c| {
+                if matches!(c, '\t' | '\r' | '\n') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect(),
         Some(WhitespaceHandling::Collapse) => {
             value.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -809,7 +809,11 @@ mod tests {
             Some(&qn),
         )
         .unwrap_err();
-        assert!(err.reason.contains("out of sequence order"), "{}", err.reason);
+        assert!(
+            err.reason.contains("out of sequence order"),
+            "{}",
+            err.reason
+        );
 
         // Exceeds maxOccurs
         let err = validate_request_body(
@@ -929,7 +933,11 @@ mod tests {
             Some(&qn),
         )
         .unwrap_err();
-        assert!(err.reason.contains("required attribute 'id'"), "{}", err.reason);
+        assert!(
+            err.reason.contains("required attribute 'id'"),
+            "{}",
+            err.reason
+        );
 
         // Invalid attribute lexical type (0 is not positiveInteger)
         let err = validate_request_body(
@@ -992,10 +1000,25 @@ mod tests {
         )
         .is_ok());
 
-        assert!(validate_request_body(b"<Builtins><Flag>yes</Flag></Builtins>", &reg, Some(&qn)).is_err());
-        assert!(validate_request_body(b"<Builtins><Bin>!!!invalid!!!</Bin></Builtins>", &reg, Some(&qn)).is_err());
-        assert!(validate_request_body(b"<Builtins><Hex>abc</Hex></Builtins>", &reg, Some(&qn)).is_err());
-        assert!(validate_request_body(b"<Builtins><Dur>30S</Dur></Builtins>", &reg, Some(&qn)).is_err());
-        assert!(validate_request_body(b"<Builtins><Dec>1.2.3</Dec></Builtins>", &reg, Some(&qn)).is_err());
+        assert!(
+            validate_request_body(b"<Builtins><Flag>yes</Flag></Builtins>", &reg, Some(&qn))
+                .is_err()
+        );
+        assert!(validate_request_body(
+            b"<Builtins><Bin>!!!invalid!!!</Bin></Builtins>",
+            &reg,
+            Some(&qn)
+        )
+        .is_err());
+        assert!(
+            validate_request_body(b"<Builtins><Hex>abc</Hex></Builtins>", &reg, Some(&qn)).is_err()
+        );
+        assert!(
+            validate_request_body(b"<Builtins><Dur>30S</Dur></Builtins>", &reg, Some(&qn)).is_err()
+        );
+        assert!(
+            validate_request_body(b"<Builtins><Dec>1.2.3</Dec></Builtins>", &reg, Some(&qn))
+                .is_err()
+        );
     }
 }

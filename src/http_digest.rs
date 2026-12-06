@@ -303,7 +303,11 @@ pub fn validate_digest_authorization(
 
     let provided_lower = creds.response.to_ascii_lowercase();
     let matches = expected_response.len() == provided_lower.len()
-        && bool::from(expected_response.as_bytes().ct_eq(provided_lower.as_bytes()));
+        && bool::from(
+            expected_response
+                .as_bytes()
+                .ct_eq(provided_lower.as_bytes()),
+        );
 
     if user_exists && matches {
         Ok(creds.username)

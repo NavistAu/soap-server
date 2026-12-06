@@ -199,12 +199,13 @@ async fn normative_rtm_full_conformance_and_w3c_xsd_oracle() {
         "SOAP12-ENV-01 success",
     );
     // Also validate nested Subcode fault against W3C soap12-envelope.xsd
-    let nested_fault = SoapFault::sender("Nested")
-        .with_subcode(
-            SoapSubcode::new("e", "http://example.com/e", "Outer")
-                .with_subcode(SoapSubcode::new("e", "http://example.com/e", "Inner")),
-        )
-        .to_xml_bytes();
+    let nested_fault =
+        SoapFault::sender("Nested")
+            .with_subcode(
+                SoapSubcode::new("e", "http://example.com/e", "Outer")
+                    .with_subcode(SoapSubcode::new("e", "http://example.com/e", "Inner")),
+            )
+            .to_xml_bytes();
     assert_valid_against_xsd(
         &nested_fault,
         "conformance/schemas/soap12-envelope.xsd",
@@ -297,7 +298,8 @@ async fn normative_rtm_full_conformance_and_w3c_xsd_oracle() {
     verified.insert("SOAP12-MU-02");
 
     // SOAP12-VER-01: Unknown Envelope namespace -> HTTP 500 + env:VersionMismatch + env:Upgrade
-    let bad_ver = r#"<env:Envelope xmlns:env="http://example.com/soap-99"><env:Body/></env:Envelope>"#;
+    let bad_ver =
+        r#"<env:Envelope xmlns:env="http://example.com/soap-99"><env:Body/></env:Envelope>"#;
     let r_ver = open_server
         .post("/soap")
         .content_type("application/soap+xml; charset=utf-8")
@@ -413,7 +415,8 @@ async fn normative_rtm_full_conformance_and_w3c_xsd_oracle() {
     verified.insert("WSS-UT-01");
 
     // WSS-TS-01: Expired wsu:Timestamp -> wsse:MessageExpired
-    let ts_created = (Utc::now() - Duration::seconds(200)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let ts_created =
+        (Utc::now() - Duration::seconds(200)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let expired = (Utc::now() - Duration::seconds(10)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let nonce2 = base64::engine::general_purpose::STANDARD.encode(b"conf-nonce-ts!!!");
     let digest2 = compute_digest(&nonce2, &created, "s3cr3t").unwrap();
@@ -448,7 +451,13 @@ async fn normative_rtm_full_conformance_and_w3c_xsd_oracle() {
         .to_str()
         .unwrap()
         .to_string();
-    let d_nonce = www.split("nonce=\"").nth(1).unwrap().split('"').next().unwrap();
+    let d_nonce = www
+        .split("nonce=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     let d_resp = compute_digest_response(
         "SHA-256",
         "admin",

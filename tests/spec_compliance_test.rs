@@ -131,7 +131,10 @@ async fn cdata_and_single_quoted_attrs_and_shadowed_xmlns_preserved() {
     resp.assert_status_ok();
     let text = resp.text();
     assert!(text.contains("<![CDATA[a < b & c]]>"), "CDATA lost: {text}");
-    assert!(text.contains("attr=\"say &quot;hi&quot;\""), "quote escaping broken: {text}");
+    assert!(
+        text.contains("attr=\"say &quot;hi&quot;\""),
+        "quote escaping broken: {text}"
+    );
     // Must parse as well-formed XML (fails if duplicate xmlns:tns was emitted!)
     roxmltree::Document::parse(&text).expect("response must be well-formed XML");
 }
@@ -255,23 +258,25 @@ async fn wssec_base64_padding_stripping_replay_blocked() {
 
     let r2 = server
         .post("/soap")
-        .bytes(axum::body::Bytes::from(make_req(nonce_unpadded).into_bytes()))
+        .bytes(axum::body::Bytes::from(
+            make_req(nonce_unpadded).into_bytes(),
+        ))
         .content_type("application/soap+xml")
         .await;
     r2.assert_status(StatusCode::BAD_REQUEST);
     let text = r2.text();
-    assert!(text.contains("wsse:FailedCheck"), "expected wsse:FailedCheck, got: {text}");
+    assert!(
+        text.contains("wsse:FailedCheck"),
+        "expected wsse:FailedCheck, got: {text}"
+    );
 }
 
 #[test]
 fn nested_soap12_subcode_serializes_correctly() {
     let fault = SoapFault::sender("Profile not found").with_subcode(
-        SoapSubcode::new("ter", "http://www.onvif.org/ver10/error", "InvalidArgVal")
-            .with_subcode(SoapSubcode::new(
-                "ter",
-                "http://www.onvif.org/ver10/error",
-                "NoProfile",
-            )),
+        SoapSubcode::new("ter", "http://www.onvif.org/ver10/error", "InvalidArgVal").with_subcode(
+            SoapSubcode::new("ter", "http://www.onvif.org/ver10/error", "NoProfile"),
+        ),
     );
     let xml = String::from_utf8(fault.to_xml_bytes()).unwrap();
     roxmltree::Document::parse(&xml).expect("valid XML");

@@ -742,10 +742,11 @@ async fn handle_soap_post(
     };
 
     // Step 5: WS-Security header selection & validation.
-    let security_block = match select_security_header(&envelope.header_blocks, &envelope.soap_version) {
-        Ok(b) => b,
-        Err(fault) => return fault_response(fault, envelope.soap_version.clone()),
-    };
+    let security_block =
+        match select_security_header(&envelope.header_blocks, &envelope.soap_version) {
+            Ok(b) => b,
+            Err(fault) => return fault_response(fault, envelope.soap_version.clone()),
+        };
 
     let mut wsse_understood = false;
     let mut authenticated_user: Option<String> = None;
@@ -849,8 +850,7 @@ async fn handle_soap_post(
         {
             continue;
         }
-        let is_wsse =
-            block.local_name == "Security" && block.namespace.as_deref() == Some(WSSE_NS);
+        let is_wsse = block.local_name == "Security" && block.namespace.as_deref() == Some(WSSE_NS);
         if is_wsse && wsse_understood {
             continue;
         }
@@ -1192,7 +1192,11 @@ mod tests {
     fn find_security_header_ignores_non_wsse_security_element() {
         let raw: &'static [u8] =
             br#"<ns:Security xmlns:ns="http://example.com/other">some content</ns:Security>"#;
-        let blocks = [make_block(Some("http://example.com/other"), "Security", raw)];
+        let blocks = [make_block(
+            Some("http://example.com/other"),
+            "Security",
+            raw,
+        )];
         let result = select_security_header(&blocks, &SoapVersion::Soap12).unwrap();
         assert!(result.is_none());
     }

@@ -14,7 +14,10 @@ const WSU_NS: &[u8] =
 pub fn parse_created(s: &str) -> Result<DateTime<Utc>, SoapFault> {
     let trimmed = s.trim();
     // xsd:dateTime requires uppercase 'T' separator and forbids lowercase 't'/'z' or space.
-    if !trimmed.contains('T') || trimmed.contains(' ') || trimmed.contains('t') || trimmed.contains('z')
+    if !trimmed.contains('T')
+        || trimmed.contains(' ')
+        || trimmed.contains('t')
+        || trimmed.contains('z')
     {
         return Err(SoapFault::wsse(
             "InvalidSecurityToken",
@@ -102,10 +105,9 @@ pub fn validate_security_timestamp(
     let mut expires_str: Option<String> = None;
 
     loop {
-        match reader
-            .read_resolved_event()
-            .map_err(|e| SoapFault::wsse("InvalidSecurity", format!("WS-Security XML error: {e}")))?
-        {
+        match reader.read_resolved_event().map_err(|e| {
+            SoapFault::wsse("InvalidSecurity", format!("WS-Security XML error: {e}"))
+        })? {
             (_, Event::Eof) => break,
             (resolved_ns, Event::Start(e)) => {
                 let is_wsu = matches!(
@@ -166,12 +168,13 @@ pub fn validate_security_timestamp(
                     let name = std::str::from_utf8(r.as_ref()).map_err(|_| {
                         SoapFault::wsse("InvalidSecurity", "Invalid UTF-8 in entity reference")
                     })?;
-                    let resolved = quick_xml::escape::resolve_xml_entity(name).ok_or_else(|| {
-                        SoapFault::wsse(
-                            "InvalidSecurity",
-                            format!("Unknown XML entity reference: &{name};"),
-                        )
-                    })?;
+                    let resolved =
+                        quick_xml::escape::resolve_xml_entity(name).ok_or_else(|| {
+                            SoapFault::wsse(
+                                "InvalidSecurity",
+                                format!("Unknown XML entity reference: &{name};"),
+                            )
+                        })?;
                     active_buf.push_str(resolved);
                 }
             }

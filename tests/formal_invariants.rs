@@ -102,8 +102,9 @@ fn invariant_soap_fault_always_produces_well_formed_xml_for_adversarial_inputs()
     for _ in 0..500 {
         let reason = rng.gen_adversarial_string(80);
         let detail = rng.gen_adversarial_string(40);
-        let fault = SoapFault::new(FaultCode::Sender, reason, Some(detail))
-            .with_subcode(SoapSubcode::new("ex", "http://example.com/err", "CustomErr"));
+        let fault = SoapFault::new(FaultCode::Sender, reason, Some(detail)).with_subcode(
+            SoapSubcode::new("ex", "http://example.com/err", "CustomErr"),
+        );
 
         let s12 = fault.to_xml_bytes();
         let s12_str = std::str::from_utf8(&s12).expect("valid utf8");
