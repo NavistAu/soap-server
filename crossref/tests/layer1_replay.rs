@@ -132,11 +132,11 @@ async fn wssec_replay() {
         resp1.body_utf8()
     );
 
-    // Second request with SAME nonce: must be rejected as replay.
+    // Second request with SAME nonce: must be rejected as replay (SOAP 1.2 Sender → HTTP 400).
     let resp2 = sut.replay("/soap", request, ct).await;
     assert_eq!(
         resp2.status,
-        500,
+        400,
         "Second wssec request with same nonce should be rejected as replay: {}",
         resp2.body_utf8()
     );

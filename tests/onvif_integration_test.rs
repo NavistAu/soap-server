@@ -357,7 +357,8 @@ async fn test_wssec_wrong_password_rejected() {
         .content_type("application/soap+xml")
         .await;
 
-    resp.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    // SOAP 1.2 Part 2 Table 20: env:Sender faults return HTTP 400 Bad Request
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
     let resp_text = resp.text();
     assert!(
         resp_text.contains("env:Fault"),
