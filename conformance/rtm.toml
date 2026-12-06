@@ -1,0 +1,95 @@
+# Normative Requirements Traceability Matrix (RTM) for soap-server
+#
+# Every normative MUST / MUST NOT / SHALL clause tracked here is verified
+# programmatically by tests/conformance_suite.rs. CI fails if any clause ID
+# is unmapped or fails.
+
+[[clause]]
+id = "SOAP12-ENV-01"
+spec = "W3C SOAP 1.2 Part 1 §5.1"
+level = "MUST"
+requirement = "Response envelopes MUST validate against the official W3C SOAP 1.2 Envelope XSD."
+
+[[clause]]
+id = "SOAP12-ENV-02"
+spec = "W3C SOAP 1.2 Part 1 §5.0"
+level = "MUST_NOT"
+requirement = "SOAP 1.2 messages MUST NOT contain a DTD (DOCTYPE) or Processing Instruction."
+
+[[clause]]
+id = "SOAP12-ENV-03"
+spec = "W3C SOAP 1.2 Part 1 §5.1.1"
+level = "MUST_NOT"
+requirement = "SOAP 1.2 Envelope, Header, and Body MUST NOT carry env:encodingStyle."
+
+[[clause]]
+id = "SOAP12-ENV-04"
+spec = "W3C SOAP 1.2 Part 1 §5.1"
+level = "MUST"
+requirement = "Header, if present, MUST precede Body; trailing elements after Body MUST be rejected."
+
+[[clause]]
+id = "SOAP12-MU-01"
+spec = "W3C SOAP 1.2 Part 1 §2.4 & §5.4.8"
+level = "MUST"
+requirement = "Unknown targeted header with mustUnderstand='true'|'1' MUST fault with env:MustUnderstand and env:NotUnderstood header, HTTP 500."
+
+[[clause]]
+id = "SOAP12-MU-02"
+spec = "W3C SOAP 1.2 Part 1 §2.2"
+level = "MUST_NOT"
+requirement = "Headers targeted at role='http://www.w3.org/2003/05/soap-envelope/role/none' MUST NOT be processed or cause MustUnderstand faults."
+
+[[clause]]
+id = "SOAP12-VER-01"
+spec = "W3C SOAP 1.2 Part 1 §2.8 & §5.4.7"
+level = "MUST"
+requirement = "Envelope with unsupported namespace MUST fault with env:VersionMismatch and env:Upgrade header, HTTP 500."
+
+[[clause]]
+id = "SOAP12-HTTP-01"
+spec = "W3C SOAP 1.2 Part 2 §7.5.1.2 Table 17"
+level = "MUST"
+requirement = "SOAP 1.2 Sender faults MUST return HTTP 400; Receiver/MustUnderstand/VersionMismatch faults MUST return HTTP 500."
+
+[[clause]]
+id = "SOAP12-HTTP-02"
+spec = "W3C SOAP 1.2 Part 2 §7.5.1.2"
+level = "MUST"
+requirement = "Unsupported Content-Type or charset MUST return HTTP 415 Unsupported Media Type."
+
+[[clause]]
+id = "SOAP12-HTTP-03"
+spec = "W3C SOAP 1.2 Part 2 Table 20"
+level = "MUST"
+requirement = "One-way SOAP operations MUST return HTTP 202 Accepted with an empty body."
+
+[[clause]]
+id = "SOAP11-ENV-01"
+spec = "W3C SOAP 1.1 §4.1 & §4.4"
+level = "MUST"
+requirement = "SOAP 1.1 responses and faults MUST validate against the official W3C SOAP 1.1 Envelope XSD and return HTTP 500 on faults."
+
+[[clause]]
+id = "WSS-UT-01"
+spec = "OASIS WS-Security 1.1 UsernameToken Profile §3.1"
+level = "MUST"
+requirement = "Replayed nonces (including Base64 padding variants) MUST be rejected with wsse:FailedCheck."
+
+[[clause]]
+id = "WSS-TS-01"
+spec = "OASIS WS-Security 1.1 Core §10"
+level = "MUST"
+requirement = "Expired wsu:Timestamp MUST be rejected with wsse:MessageExpired."
+
+[[clause]]
+id = "DIGEST-01"
+spec = "RFC 7616 §3.3 & §3.4"
+level = "MUST"
+requirement = "HTTP Digest MUST support MD5 & SHA-256 with qop=auth, reject replayed nc with stale=true, and issue WWW-Authenticate on 401."
+
+[[clause]]
+id = "XSD-01"
+spec = "W3C XML Schema 1.0 Part 1 & Part 2"
+level = "MUST"
+requirement = "Request validator MUST enforce sequence order, minOccurs/maxOccurs, xsi:nil/nillable, required attributes, simpleType facets, and built-in lexical types."

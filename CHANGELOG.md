@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+Major specification compliance, security, XSD validation, and formal verification release.
+
+### Added
+
+- **Recursive XSD 1.0 validator** (`src/xsd/validator.rs`): validates `minOccurs`/`maxOccurs`, `<xs:sequence>` ordering, `xsi:nil`/`nillable`, required/prohibited/fixed attributes, nested complexType children, `<xs:simpleType>` facets (`enumeration`, `length`/`minLength`/`maxLength`, `minInclusive`/`maxInclusive`/`minExclusive`/`maxExclusive`, `totalDigits`/`fractionDigits`, `whiteSpace`, `list`, `union`), and built-in XSD 1.0 lexical types.
+- **HTTP Digest Authentication (RFC 2617 / RFC 7616)** (`soap_server::http_digest`): zero-dependency `MD5`, `MD5-sess`, `SHA-256`, and `SHA-256-sess` with `qop="auth"`, server nonce TTL, strict `nc` monotonicity replay protection (`stale=true`), and `.http_digest_realm(...)` on `ServerBuilder`.
+- **Per-operation authorization hook**: `.operation_authorizer(|user, op| ...)` on `ServerBuilder` (invoked after WS-Security or HTTP Digest authentication) and `DispatchEntry::operation_name`.
+- **SOAP 1.2 strictness & fault extensions**: recursive `SoapSubcode`, `NotUnderstoodHeader` (`<env:NotUnderstood>` on `MustUnderstand`), `<env:Upgrade>` on `VersionMismatch`, `SoapFault::wsse(...)`, `SoapFault::with_http_status(...)`, `.require_soap12()`, and `.understood_header(ns, local)` on `ServerBuilder`.
+- **Normative conformance & formal verification**: self-verifying Requirements Traceability Matrix (`conformance/rtm.toml`), official W3C SOAP 1.1 & 1.2 XSD oracle (`xmllint` enforced via `REQUIRE_XMLLINT=1` in CI), property-based/state-machine invariant proofs (`tests/formal_invariants.rs`), and scheduled Kani bounded model checking (`.github/workflows/formal.yml`).
+
+### Fixed
+
+- **SOAP 1.1/1.2 HTTP binding & envelope compliance**: return HTTP `415` on unsupported `Content-Type`/charset, `400` on SOAP 1.2 `Sender` faults, `500` on `Receiver`/`MustUnderstand`/`VersionMismatch` and all SOAP 1.1 faults, and `202 Accepted` on one-way operations; enforce `Content-Type` vs Envelope version match, SOAP 1.2 `action` parameter, `mustUnderstand` lexical/runtime rules, `role`/`actor` targeting, `CDATA` preservation, `DOCTYPE`/PI rejection, `env:encodingStyle` rejection in SOAP 1.2, empty `<Body/>`, namespace shadowing deduplication, and XML 1.0 illegal control-character stripping.
+- **WS-Security hardening**: key `RotatingNonceCache` on decoded raw nonce bytes (closing Base64 padding-stripping replay bypasses), derive nonce cache half-window from `2 * timestamp_tolerance_secs`, enforce `<wsu:Timestamp>`/`<wsu:Expires>` (`wsse:MessageExpired`), rewrite `UsernameToken` parsing with `quick_xml::NsReader`, default `Password/@Type` to `PasswordText`, validate `Nonce/@EncodingType`, remove username-enumeration timing differences, and emit standard `wsse:*` fault codes.
+- **WSDL & XSD resolution**: fix inline `<xs:schema>` serialization, multi-schema resolution, `<xs:choice>`, optional `<xs:sequence minOccurs="0">`, `<xs:element ref="..." minOccurs="0"/>`, `<xs:any>`, `<xs:group ref="..."/>`, `<xs:extension>` attributes, and `nillable="1"`.
+
 ## [0.1.1] - 2026-06-03
 
 A documentation + release-tooling release; no runtime behavior changes.

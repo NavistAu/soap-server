@@ -1,6 +1,11 @@
 //! SOAP fault types and serialization for SOAP 1.1 and 1.2.
-use crate::xml_escape::escape_text;
+use crate::xml_escape::{escape_attr, escape_text};
 use thiserror::Error;
+
+const SOAP11_ENV_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+const SOAP12_ENV_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
+const WSSE_NS: &str =
+    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaultCode {
@@ -24,18 +29,76 @@ impl FaultCode {
         }
     }
 
-    /// Returns the SOAP 1.1 fault code string (e.g. `"env:Client"`, `"env:Server"`).
-    /// Use this when serializing SOAP 1.1 responses.
+    /// Returns the SOAP 1.1 fault code string (e.g. `"SOAP-ENV:Client"`, `"SOAP-ENV:Server"`).
+    /// Matches the `xmlns:SOAP-ENV` prefix declared on SOAP 1.1 fault envelopes.
     pub fn as_soap11_str(&self) -> &'static str {
         match self {
-            FaultCode::VersionMismatch => "env:VersionMismatch",
-            FaultCode::MustUnderstand => "env:MustUnderstand",
+            FaultCode::VersionMismatch => "SOAP-ENV:VersionMismatch",
+            FaultCode::MustUnderstand => "SOAP-ENV:MustUnderstand",
             // DataEncodingUnknown has no SOAP 1.1 equivalent — map to Server per Apache CXF
-            FaultCode::DataEncodingUnknown => "env:Server",
-            FaultCode::Sender => "env:Client",
-            FaultCode::Receiver => "env:Server",
+            FaultCode::DataEncodingUnknown => "SOAP-ENV:Server",
+            FaultCode::Sender => "SOAP-ENV:Client",
+            FaultCode::Receiver => "SOAP-ENV:Server",
         }
     }
+}
+
+/// A hierarchical SOAP 1.2 `<env:Subcode>` entry (W3C SOAP 1.2 Part 1 §5.4.1.2).
+///
+/// Each subcode carries a namespace-qualified QName (`prefix:local` with `xmlns:prefix="namespace"`)
+/// and an optional nested child subcode (used e.g. by ONVIF `ter:InvalidArgVal` → `ter:NoProfile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoapSubcode {
+    pub prefix: String,
+    pub namespace: String,
+    pub local: String,
+    pub subcode: Option<Box<SoapSubcode>>,
+}
+
+impl SoapSubcode {
+    pub fn new(
+        prefix: impl Into<String>,
+        namespace: impl Into<String>,
+        local: impl Into<String>,
+    ) -> Self {
+        Self {
+            prefix: prefix.into(),
+            namespace: namespace.into(),
+            local: local.into(),
+            subcode: None,
+        }
+    }
+
+    pub fn with_subcode(mut self, child: SoapSubcode) -> Self {
+        self.subcode = Some(Box::new(child));
+        self
+    }
+
+    fn to_soap12_xml(&self) -> String {
+        let prefix = escape_attr(&self.prefix);
+        let ns = escape_attr(&self.namespace);
+        let local = escape_text(&self.local);
+        let nested = match &self.subcode {
+            Some(child) => child.to_soap12_xml(),
+            None => String::new(),
+        };
+        if ns.is_empty() {
+            format!("<env:Subcode><env:Value>{local}</env:Value>{nested}</env:Subcode>")
+        } else {
+            format!(
+                r#"<env:Subcode><env:Value xmlns:{prefix}="{ns}">{prefix}:{local}</env:Value>{nested}</env:Subcode>"#
+            )
+        }
+    }
+}
+
+/// A QName identifying a header block not understood by the SOAP node, serialized as
+/// `<env:NotUnderstood qname="p:Local" xmlns:p="..."/>` in SOAP 1.2 `MustUnderstand` faults
+/// (W3C SOAP 1.2 Part 1 §5.4.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotUnderstoodHeader {
+    pub namespace: Option<String>,
+    pub local: String,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -47,6 +110,22 @@ pub struct SoapFault {
     /// Raw, verbatim XML to emit as the fault detail child element (not escaped).
     /// Takes precedence over `detail` when both are set.
     pub detail_xml: Option<String>,
+    /// Optional hierarchical SOAP 1.2 `<env:Subcode>` (boxed to keep `SoapFault` compact).
+    pub subcode: Option<Box<SoapSubcode>>,
+    /// Optional SOAP 1.2 metadata (`Node`, `Role`, `NotUnderstood`, `Upgrade`), boxed to keep
+    /// `Result<_, SoapFault>` small.
+    extra: Option<Box<SoapFaultExtra>>,
+    /// Optional HTTP status code override (e.g. 401 Unauthorized). When `None`, the status code
+    /// is derived from SOAP version and `FaultCode` per SOAP 1.1 §6.2 / SOAP 1.2 Part 2 Table 20.
+    pub http_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SoapFaultExtra {
+    node: Option<String>,
+    role: Option<String>,
+    not_understood: Vec<NotUnderstoodHeader>,
+    upgrade_envelopes: Vec<String>,
 }
 
 impl SoapFault {
@@ -56,7 +135,15 @@ impl SoapFault {
             reason: reason.into(),
             detail,
             detail_xml: None,
+            subcode: None,
+            extra: None,
+            http_status: None,
         }
+    }
+
+    fn extra_mut(&mut self) -> &mut SoapFaultExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(SoapFaultExtra::default()))
     }
 
     /// Attach a raw XML child element as the fault detail. The provided XML is emitted
@@ -65,6 +152,71 @@ impl SoapFault {
     pub fn with_detail_xml(mut self, xml: impl Into<String>) -> Self {
         self.detail_xml = Some(xml.into());
         self
+    }
+
+    /// Attach a SOAP 1.2 `<env:Subcode>` (with optional nested subcodes).
+    pub fn with_subcode(mut self, subcode: SoapSubcode) -> Self {
+        self.subcode = Some(Box::new(subcode));
+        self
+    }
+
+    /// Attach a SOAP 1.2 `<env:Node>` URI.
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
+        self.extra_mut().node = Some(node.into());
+        self
+    }
+
+    /// Attach a SOAP 1.2 `<env:Role>` (or SOAP 1.1 `<faultactor>`) URI.
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.extra_mut().role = Some(role.into());
+        self
+    }
+
+    /// Attach a `<env:NotUnderstood>` header block for a `MustUnderstand` fault.
+    pub fn with_not_understood(
+        mut self,
+        namespace: Option<String>,
+        local: impl Into<String>,
+    ) -> Self {
+        self.extra_mut().not_understood.push(NotUnderstoodHeader {
+            namespace,
+            local: local.into(),
+        });
+        self
+    }
+
+    /// Attach `<env:Upgrade>` supported envelope namespaces for a `VersionMismatch` fault.
+    pub fn with_upgrade_envelopes(mut self, namespaces: Vec<String>) -> Self {
+        self.extra_mut().upgrade_envelopes = namespaces;
+        self
+    }
+
+    /// Override the HTTP status code used when sending this fault.
+    pub fn with_http_status(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
+    }
+
+    /// Compute the spec-compliant HTTP status code for this fault and SOAP version.
+    ///
+    /// - SOAP 1.1 §6.2: all faults return `500 Internal Server Error`.
+    /// - SOAP 1.2 Part 2 §7.5.1.2 Table 20: `env:Sender` returns `400 Bad Request`;
+    ///   `env:Receiver`, `env:VersionMismatch`, `env:MustUnderstand`, and
+    ///   `env:DataEncodingUnknown` return `500 Internal Server Error`.
+    pub fn http_status_code(&self, version: &crate::wsdl::definitions::SoapVersion) -> u16 {
+        if let Some(status) = self.http_status {
+            return status;
+        }
+        match version {
+            crate::wsdl::definitions::SoapVersion::Soap11 => 500,
+            crate::wsdl::definitions::SoapVersion::Soap12 => match self.code {
+                FaultCode::Sender => 400,
+                FaultCode::Receiver
+                | FaultCode::VersionMismatch
+                | FaultCode::MustUnderstand
+                | FaultCode::DataEncodingUnknown => 500,
+            },
+        }
     }
 
     pub fn sender(reason: impl Into<String>) -> Self {
@@ -77,6 +229,7 @@ impl SoapFault {
 
     pub fn version_mismatch() -> Self {
         Self::new(FaultCode::VersionMismatch, "SOAP version mismatch", None)
+            .with_upgrade_envelopes(vec![SOAP12_ENV_NS.to_string(), SOAP11_ENV_NS.to_string()])
     }
 
     pub fn must_understand(header: &str) -> Self {
@@ -85,6 +238,30 @@ impl SoapFault {
             format!("Header not understood: {header}"),
             None,
         )
+    }
+
+    pub fn must_understand_headers(headers: Vec<NotUnderstoodHeader>) -> Self {
+        let names: Vec<String> = headers
+            .iter()
+            .map(|h| match &h.namespace {
+                Some(ns) => format!("{{{ns}}}{}", h.local),
+                None => h.local.clone(),
+            })
+            .collect();
+        let mut fault = Self::new(
+            FaultCode::MustUnderstand,
+            format!("Header not understood: {}", names.join(", ")),
+            None,
+        );
+        fault.extra_mut().not_understood = headers;
+        fault
+    }
+
+    /// Construct a WS-Security fault with the OASIS WS-Security Core §12 fault code
+    /// (e.g. `"FailedAuthentication"`, `"InvalidSecurity"`, `"InvalidSecurityToken"`,
+    /// `"UnsupportedSecurityToken"`, `"FailedCheck"`, `"MessageExpired"`).
+    pub fn wsse(local_code: &str, reason: impl Into<String>) -> Self {
+        Self::sender(reason).with_subcode(SoapSubcode::new("wsse", WSSE_NS, local_code))
     }
 
     pub fn action_not_supported(action: &str) -> Self {
@@ -109,16 +286,23 @@ impl SoapFault {
     }
 
     fn to_xml_bytes_v11(&self) -> Vec<u8> {
-        let ns = "http://schemas.xmlsoap.org/soap/envelope/";
-        let faultcode = match &self.code {
-            FaultCode::Sender => "SOAP-ENV:Client",
-            FaultCode::Receiver => "SOAP-ENV:Server",
-            FaultCode::VersionMismatch => "SOAP-ENV:VersionMismatch",
-            FaultCode::MustUnderstand => "SOAP-ENV:MustUnderstand",
-            // DataEncodingUnknown has no SOAP 1.1 equivalent — map to Server per Apache CXF
-            FaultCode::DataEncodingUnknown => "SOAP-ENV:Server",
+        let faultcode_el = if let Some(sub) = &self.subcode {
+            if sub.namespace == WSSE_NS {
+                let prefix = escape_attr(&sub.prefix);
+                let ns = escape_attr(&sub.namespace);
+                let local = escape_text(&sub.local);
+                format!(r#"<faultcode xmlns:{prefix}="{ns}">{prefix}:{local}</faultcode>"#)
+            } else {
+                format!("<faultcode>{}</faultcode>", self.code.as_soap11_str())
+            }
+        } else {
+            format!("<faultcode>{}</faultcode>", self.code.as_soap11_str())
         };
         let reason = escape_text(&self.reason);
+        let actor_xml = match self.extra.as_ref().and_then(|e| e.role.as_deref()) {
+            Some(r) => format!("<faultactor>{}</faultactor>", escape_text(r)),
+            None => String::new(),
+        };
         let detail_xml = if let Some(raw) = &self.detail_xml {
             format!("<detail>{raw}</detail>")
         } else {
@@ -128,15 +312,34 @@ impl SoapFault {
             }
         };
         format!(
-            r#"<SOAP-ENV:Envelope xmlns:SOAP-ENV="{ns}"><SOAP-ENV:Body><SOAP-ENV:Fault><faultcode>{faultcode}</faultcode><faultstring>{reason}</faultstring>{detail_xml}</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
-        ).into_bytes()
+            r#"<SOAP-ENV:Envelope xmlns:SOAP-ENV="{SOAP11_ENV_NS}"><SOAP-ENV:Body><SOAP-ENV:Fault>{faultcode_el}<faultstring>{reason}</faultstring>{actor_xml}{detail_xml}</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
+        )
+        .into_bytes()
     }
 
     /// Serialize to a complete SOAP 1.2 envelope XML string.
-    /// HTTP status is always 500 per W3C SOAP 1.2 spec Section 7.4.2 (FLT-03).
+    ///
+    /// HTTP status codes follow W3C SOAP 1.2 Part 2 §7.5.1.2 Table 20 (`400` for `Sender`,
+    /// `500` for `Receiver`/`VersionMismatch`/`MustUnderstand`/`DataEncodingUnknown`); see
+    /// [`SoapFault::http_status_code`].
     pub fn to_xml_bytes(&self) -> Vec<u8> {
         let code = self.code.as_soap12_str();
         let reason = escape_text(&self.reason);
+
+        let subcode_xml = match &self.subcode {
+            Some(sub) => sub.to_soap12_xml(),
+            None => String::new(),
+        };
+
+        let node_xml = match self.extra.as_ref().and_then(|e| e.node.as_deref()) {
+            Some(n) => format!("<env:Node>{}</env:Node>", escape_text(n)),
+            None => String::new(),
+        };
+
+        let role_xml = match self.extra.as_ref().and_then(|e| e.role.as_deref()) {
+            Some(r) => format!("<env:Role>{}</env:Role>", escape_text(r)),
+            None => String::new(),
+        };
 
         // SOAP 1.2 env:Detail is element-only (xs:any children; no character data).
         // The human-readable message is already in Reason/Text, so when only a
@@ -147,8 +350,41 @@ impl SoapFault {
             String::new()
         };
 
+        // Build optional <env:Header> for NotUnderstood (§5.4.8) and Upgrade (§5.4.7).
+        let mut header_blocks = String::new();
+        if let Some(extra) = &self.extra {
+            for (idx, h) in extra.not_understood.iter().enumerate() {
+                let local = escape_attr(&h.local);
+                if let Some(ns) = &h.namespace {
+                    let p = format!("nu{idx}");
+                    let ns_esc = escape_attr(ns);
+                    header_blocks.push_str(&format!(
+                        r#"<env:NotUnderstood qname="{p}:{local}" xmlns:{p}="{ns_esc}"/>"#
+                    ));
+                } else {
+                    header_blocks.push_str(&format!(r#"<env:NotUnderstood qname="{local}"/>"#));
+                }
+            }
+            if self.code == FaultCode::VersionMismatch && !extra.upgrade_envelopes.is_empty() {
+                header_blocks.push_str("<env:Upgrade>");
+                for (idx, ns) in extra.upgrade_envelopes.iter().enumerate() {
+                    let p = format!("ns{idx}");
+                    let ns_esc = escape_attr(ns);
+                    header_blocks.push_str(&format!(
+                        r#"<env:SupportedEnvelope qname="{p}:Envelope" xmlns:{p}="{ns_esc}"/>"#
+                    ));
+                }
+                header_blocks.push_str("</env:Upgrade>");
+            }
+        }
+        let header_xml = if header_blocks.is_empty() {
+            String::new()
+        } else {
+            format!("<env:Header>{header_blocks}</env:Header>")
+        };
+
         let xml = format!(
-            r#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope"><env:Body><env:Fault><env:Code><env:Value>{code}</env:Value></env:Code><env:Reason><env:Text xml:lang="en">{reason}</env:Text></env:Reason>{detail_xml}</env:Fault></env:Body></env:Envelope>"#
+            r#"<env:Envelope xmlns:env="{SOAP12_ENV_NS}">{header_xml}<env:Body><env:Fault><env:Code><env:Value>{code}</env:Value>{subcode_xml}</env:Code><env:Reason><env:Text xml:lang="en">{reason}</env:Text></env:Reason>{node_xml}{role_xml}{detail_xml}</env:Fault></env:Body></env:Envelope>"#
         );
 
         xml.into_bytes()
@@ -195,19 +431,19 @@ mod tests {
 
     #[test]
     fn fault_code_sender_as_soap11_str() {
-        assert_eq!(FaultCode::Sender.as_soap11_str(), "env:Client");
+        assert_eq!(FaultCode::Sender.as_soap11_str(), "SOAP-ENV:Client");
     }
 
     #[test]
     fn fault_code_receiver_as_soap11_str() {
-        assert_eq!(FaultCode::Receiver.as_soap11_str(), "env:Server");
+        assert_eq!(FaultCode::Receiver.as_soap11_str(), "SOAP-ENV:Server");
     }
 
     #[test]
     fn fault_code_version_mismatch_as_soap11_str() {
         assert_eq!(
             FaultCode::VersionMismatch.as_soap11_str(),
-            "env:VersionMismatch"
+            "SOAP-ENV:VersionMismatch"
         );
     }
 
@@ -215,14 +451,17 @@ mod tests {
     fn fault_code_must_understand_as_soap11_str() {
         assert_eq!(
             FaultCode::MustUnderstand.as_soap11_str(),
-            "env:MustUnderstand"
+            "SOAP-ENV:MustUnderstand"
         );
     }
 
     #[test]
     fn fault_code_data_encoding_unknown_as_soap11_str() {
-        // DataEncodingUnknown has no SOAP 1.1 equivalent — maps to env:Server
-        assert_eq!(FaultCode::DataEncodingUnknown.as_soap11_str(), "env:Server");
+        // DataEncodingUnknown has no SOAP 1.1 equivalent — maps to SOAP-ENV:Server
+        assert_eq!(
+            FaultCode::DataEncodingUnknown.as_soap11_str(),
+            "SOAP-ENV:Server"
+        );
     }
 
     #[test]

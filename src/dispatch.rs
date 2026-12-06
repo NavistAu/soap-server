@@ -6,12 +6,14 @@ use crate::handler::SoapHandler;
 use crate::qname::QName;
 use crate::wsdl::definitions::BindingStyle;
 use crate::wsdl::resolver::ResolvedWsdl;
-use crate::xsd::types::{ComplexContent, TypeRegistry};
+use crate::xsd::types::TypeRegistry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A single routing entry — holds the handler plus metadata needed by the pipeline.
 pub struct DispatchEntry {
+    /// The WSDL operation name (e.g. `"GetDeviceInformation"`).
+    pub operation_name: String,
     pub handler: Arc<dyn SoapHandler>,
     /// Whether this operation requires authentication (controlled by auth_bypass set at startup).
     pub auth_required: bool,
@@ -25,6 +27,8 @@ pub struct DispatchEntry {
     /// this is the named type QName rather than the element QName.
     /// `None` means genuinely no schema is expected (empty/omitted input) — validation passes.
     pub validation_type: Option<QName>,
+    /// True if the WSDL operation is one-way (`<wsdl:output>` absent) — HTTP 202 Accepted.
+    pub is_one_way: bool,
 }
 
 impl std::fmt::Debug for DispatchEntry {
@@ -130,8 +134,12 @@ fn collect_ops_for_service(
         for port in &service.ports {
             let binding_local = &port.binding.local_name;
             if let Some(binding) = resolved.definition.bindings.get(binding_local) {
-                let style = binding.soap_binding.style.clone();
                 for binding_op in &binding.operations {
+                    // Per WSDL 1.1 §3.4, <soap:operation style="..."> overrides <soap:binding style="...">.
+                    let style = binding_op
+                        .style
+                        .clone()
+                        .unwrap_or_else(|| binding.soap_binding.style.clone());
                     let rpc_ns = if style == BindingStyle::Rpc {
                         binding_op
                             .input
@@ -145,7 +153,7 @@ fn collect_ops_for_service(
                     all_binding_ops.push((
                         binding_op.name.clone(),
                         binding_op.soap_action.clone(),
-                        style.clone(),
+                        style,
                         rpc_ns,
                     ));
                 }
@@ -156,8 +164,11 @@ fn collect_ops_for_service(
     // If no services defined (and collecting for all), fall back to all bindings directly.
     if all_binding_ops.is_empty() && service_name.is_none() {
         for binding in resolved.definition.bindings.values() {
-            let style = binding.soap_binding.style.clone();
             for binding_op in &binding.operations {
+                let style = binding_op
+                    .style
+                    .clone()
+                    .unwrap_or_else(|| binding.soap_binding.style.clone());
                 let rpc_ns = if style == BindingStyle::Rpc {
                     binding_op
                         .input
@@ -171,7 +182,7 @@ fn collect_ops_for_service(
                 all_binding_ops.push((
                     binding_op.name.clone(),
                     binding_op.soap_action.clone(),
-                    style.clone(),
+                    style,
                     rpc_ns,
                 ));
             }
@@ -265,17 +276,23 @@ fn build_dispatch_table_from_ops(
             (elem_qname, val_type)
         };
 
+        let is_one_way = is_operation_one_way(resolved, &op_name);
+
         let entry_for_element = DispatchEntry {
+            operation_name: op_name.clone(),
             handler: handler.clone(),
             auth_required,
             input_type: input_type.clone(),
             validation_type: validation_type.clone(),
+            is_one_way,
         };
         let entry_for_action = DispatchEntry {
+            operation_name: op_name,
             handler,
             auth_required,
             input_type,
             validation_type,
+            is_one_way,
         };
 
         // Index by input element QName.
@@ -328,6 +345,18 @@ fn resolve_input_element(resolved: &ResolvedWsdl, op_name: &str) -> Option<QName
     None
 }
 
+/// Check whether a WSDL operation is one-way (no `<wsdl:output>` element).
+fn is_operation_one_way(resolved: &ResolvedWsdl, op_name: &str) -> bool {
+    for port_type in resolved.definition.port_types.values() {
+        for op in &port_type.operations {
+            if op.name == op_name {
+                return op.output.is_none();
+            }
+        }
+    }
+    false
+}
+
 /// Route an incoming request to its handler.
 ///
 /// Tries `by_element` lookup first (document/literal dispatch by body first-child QName).
@@ -338,154 +367,54 @@ pub fn route<'a>(
     body_first_child_qname: &QName,
     soap_action: Option<&str>,
 ) -> Result<&'a DispatchEntry, SoapFault> {
-    // Primary: by element QName.
-    if let Some(entry) = table.by_element.get(body_first_child_qname) {
-        return Ok(entry);
-    }
+    route_optional(table, Some(body_first_child_qname), soap_action)
+}
 
-    // Fallback: by SOAPAction header.
-    if let Some(action) = soap_action {
-        if let Some(entry) = table.by_action.get(action) {
+/// Route an incoming request when the SOAP Body may be empty (`None`).
+///
+/// Supports empty-body document/literal requests routed via `SOAPAction` (SOAP 1.1)
+/// or the `Content-Type` `action` parameter (SOAP 1.2).
+pub fn route_optional<'a>(
+    table: &'a DispatchTable,
+    body_first_child_qname: Option<&QName>,
+    soap_action: Option<&str>,
+) -> Result<&'a DispatchEntry, SoapFault> {
+    // Primary: by element QName when body has a child element.
+    if let Some(qname) = body_first_child_qname {
+        if let Some(entry) = table.by_element.get(qname) {
             return Ok(entry);
         }
     }
 
-    Err(SoapFault::action_not_supported(
-        &body_first_child_qname.to_string(),
-    ))
-    // Note: default_handler is not reachable via route() — it is used at build_dispatch_table()
-    // time to fill entries for unregistered operations, so by dispatch time all entries exist.
+    // Fallback: by SOAPAction / SOAP 1.2 action parameter.
+    if let Some(action) = soap_action {
+        if !action.is_empty() {
+            if let Some(entry) = table.by_action.get(action) {
+                return Ok(entry);
+            }
+        }
+    }
+
+    let label = body_first_child_qname
+        .map(|q| q.to_string())
+        .or_else(|| soap_action.map(|a| a.to_string()))
+        .unwrap_or_else(|| "<empty body>".to_string());
+
+    Err(SoapFault::action_not_supported(&label))
 }
 
-/// XSD-11: Structural validation of the request body against the operation's input type.
+/// XSD-11: Recursive structural and lexical validation of the request body against the
+/// operation's input type.
 ///
-/// Parses `body_bytes` as XML and checks that all elements with `min_occurs > 0` in the
-/// resolved ComplexType are present as children of the root element.
-///
-/// Returns `Ok(())` if:
-/// - `input_type` is `None` (no type information — skip validation)
-/// - `input_type` is `Some(qname)` but `qname` is not in the registry (unknown type — skip)
-/// - All required elements are present
-///
-/// Returns `Err(SoapFault::sender(...))` if a required child element is missing.
+/// Delegates to the internal XSD 1.0 validator, checking cardinality
+/// (`minOccurs`/`maxOccurs`), sequence ordering, `xsi:nil`/`nillable`, attributes,
+/// recursive child types, simpleType facets, and built-in XSD 1.0 lexical types.
 pub fn validate_request(
     body_bytes: &[u8],
     type_registry: &TypeRegistry,
     input_type: Option<&QName>,
 ) -> Result<(), SoapFault> {
-    let Some(qname) = input_type else {
-        return Ok(());
-    };
-
-    let Some(xsd_type) = type_registry.lookup(qname) else {
-        return Ok(()); // Unknown type — skip validation (not an error)
-    };
-
-    // Extract required element names from the ComplexType.
-    let required_names = collect_required_element_names(xsd_type);
-    if required_names.is_empty() {
-        return Ok(());
-    }
-
-    // Parse body_bytes and collect the local names of direct children of the root element.
-    let present_children = parse_child_element_names(body_bytes)
-        .map_err(|e| SoapFault::sender(format!("Schema validation failed: malformed XML: {e}")))?;
-
-    for required in &required_names {
-        if !present_children.contains(required) {
-            return Err(SoapFault::sender(format!(
-                "Schema validation failed: required element '{required}' is missing"
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Collect local names of elements with min_occurs > 0 from the top-level content model.
-fn collect_required_element_names(xsd_type: &crate::xsd::types::XsdType) -> Vec<String> {
-    use crate::xsd::types::XsdType;
-    match xsd_type {
-        XsdType::Complex(ct) => collect_required_from_content(&ct.content),
-        XsdType::Simple(_) => vec![],
-    }
-}
-
-fn collect_required_from_content(content: &ComplexContent) -> Vec<String> {
-    let elements = match content {
-        ComplexContent::Sequence(els) | ComplexContent::All(els) => els,
-        // xs:choice: individual children are NOT independently required — the choice
-        // as a whole may be required (minOccurs > 0 on the choice group itself), but
-        // a valid request only provides ONE branch. Returning an empty required list
-        // prevents the validator from demanding all branches simultaneously.
-        ComplexContent::Choice(_) => return vec![],
-        ComplexContent::ComplexExtension { content, .. } => {
-            return collect_required_from_content(content)
-        }
-        ComplexContent::ComplexRestriction { content, .. } => {
-            return collect_required_from_content(content)
-        }
-        ComplexContent::Empty | ComplexContent::SimpleContent(_) => return vec![],
-    };
-
-    elements
-        .iter()
-        .filter_map(|el| {
-            if el.min_occurs > 0 {
-                el.name.clone()
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Use quick-xml to parse body_bytes and return the local names of direct children
-/// of the root element (one level deep).
-fn parse_child_element_names(body_bytes: &[u8]) -> Result<HashSet<String>, String> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
-    let mut reader = Reader::from_reader(body_bytes);
-    reader.config_mut().trim_text(true);
-
-    let mut depth: u32 = 0;
-    let mut children: HashSet<String> = HashSet::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                if depth == 2 {
-                    // Direct child of root element
-                    let local_name = e.local_name();
-                    let name = std::str::from_utf8(local_name.as_ref())
-                        .map_err(|e| e.to_string())?
-                        .to_string();
-                    children.insert(name);
-                }
-            }
-            Ok(Event::Empty(e)) if depth == 1 => {
-                // Self-closing direct child of root
-                let local_name = e.local_name();
-                let name = std::str::from_utf8(local_name.as_ref())
-                    .map_err(|e| e.to_string())?
-                    .to_string();
-                children.insert(name);
-            }
-            Ok(Event::End(_)) => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(e.to_string()),
-            _ => {}
-        }
-    }
-
-    Ok(children)
+    crate::xsd::validator::validate_request_body(body_bytes, type_registry, input_type)
 }
 
 #[cfg(test)]
@@ -561,11 +490,13 @@ mod tests {
         let binding_op = BindingOperation {
             name: op_name.to_string(),
             soap_action: soap_action.to_string(),
+            style: None,
             input: BindingMessage {
                 body: SoapBody {
                     use_attr: UseStyle::Literal,
                     namespace: None,
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -574,6 +505,7 @@ mod tests {
                     use_attr: UseStyle::Literal,
                     namespace: None,
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -901,11 +833,13 @@ mod tests {
         let binding_op = BindingOperation {
             name: op_name.to_string(),
             soap_action: soap_action.to_string(),
+            style: None,
             input: BindingMessage {
                 body: SoapBody {
                     use_attr: UseStyle::Encoded,
                     namespace: rpc_namespace.map(|s| s.to_string()),
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -914,6 +848,7 @@ mod tests {
                     use_attr: UseStyle::Encoded,
                     namespace: rpc_namespace.map(|s| s.to_string()),
                     encoding_style: None,
+                    parts: None,
                 },
                 headers: vec![],
             },
@@ -1030,11 +965,13 @@ mod tests {
             operations: vec![BindingOperation {
                 name: "OpA".to_string(),
                 soap_action: "urn:OpA".to_string(),
+                style: None,
                 input: BindingMessage {
                     body: SoapBody {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1043,6 +980,7 @@ mod tests {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1059,11 +997,13 @@ mod tests {
             operations: vec![BindingOperation {
                 name: "OpB".to_string(),
                 soap_action: "urn:OpB".to_string(),
+                style: None,
                 input: BindingMessage {
                     body: SoapBody {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },
@@ -1072,6 +1012,7 @@ mod tests {
                         use_attr: UseStyle::Literal,
                         namespace: None,
                         encoding_style: None,
+                        parts: None,
                     },
                     headers: vec![],
                 },

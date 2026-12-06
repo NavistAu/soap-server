@@ -103,7 +103,7 @@ pub enum BindingStyle {
 }
 
 /// SOAP version for a binding.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SoapVersion {
     Soap11,
     Soap12,
@@ -114,6 +114,8 @@ pub enum SoapVersion {
 pub struct BindingOperation {
     pub name: String,
     pub soap_action: String,
+    /// Optional per-operation style override (`<soap:operation style="rpc|document"/>`).
+    pub style: Option<BindingStyle>,
     pub input: BindingMessage,
     pub output: BindingMessage,
 }
@@ -131,6 +133,8 @@ pub struct SoapBody {
     pub use_attr: UseStyle,
     pub namespace: Option<String>,
     pub encoding_style: Option<String>,
+    /// Optional `parts="..."` attribute listing space-separated message part names.
+    pub parts: Option<Vec<String>>,
 }
 
 /// The use attribute for soap:body and soap:header.

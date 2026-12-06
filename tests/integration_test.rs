@@ -324,8 +324,8 @@ async fn post_with_wrong_password_returns_fault_handler_not_called() {
         .content_type("application/soap+xml")
         .await;
 
-    // Should return 500 with SOAP fault
-    resp.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    // SOAP 1.2 Part 2 Table 20: env:Sender faults return HTTP 400 Bad Request
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
     let resp_text = resp.text();
     assert!(
         resp_text.contains("env:Fault"),
@@ -413,7 +413,8 @@ async fn post_unknown_operation_returns_sender_fault() {
         .content_type("application/soap+xml")
         .await;
 
-    resp.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    // SOAP 1.2 Part 2 Table 20: env:Sender faults return HTTP 400 Bad Request
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
     let resp_text = resp.text();
     assert!(
         resp_text.contains("env:Fault"),
@@ -543,14 +544,14 @@ async fn multi_service_routing() {
         "Expected OpBResponse, got: {text}"
     );
 
-    // POST to /soap/a with ServiceB's operation (OpB) → 500 fault (not found in ServiceA's table)
+    // POST to /soap/a with ServiceB's operation (OpB) → 400 Sender fault (not found in ServiceA's table)
     let body_b_wrong_path = r#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" xmlns:tns="http://example.com/multi"><env:Body><tns:OpB/></env:Body></env:Envelope>"#.to_string();
     let resp = server
         .post("/soap/a")
         .bytes(axum::body::Bytes::from(body_b_wrong_path.into_bytes()))
         .content_type("application/soap+xml")
         .await;
-    resp.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
     let text = resp.text();
     assert!(
         text.contains("env:Fault"),

@@ -17,15 +17,17 @@ for exactly what it does and does not do.
 
 ## Features
 
-- **SOAP 1.1 and 1.2** — auto-detects version from the `Content-Type` header and envelope
-  namespace; responds in the same version as the incoming request.
+- **SOAP 1.1 and 1.2** — full HTTP binding compliance (`415` unsupported media type, `400` SOAP 1.2 `Sender` faults, `500` `Receiver`/`MustUnderstand`/`VersionMismatch` & SOAP 1.1 faults, `202 Accepted` one-way ops), `mustUnderstand`/`NotUnderstood`, `VersionMismatch`/`Upgrade`, recursive `<env:Subcode>`, and optional `.require_soap12()`.
 - **WSDL-driven dispatch** — operations are discovered from the WSDL at server build time.
   Registering a handler for an operation name that does not exist in the WSDL causes
   `.build()` to return `Err` — no runtime panics on misnamed operations.
-- **WS-Security (UsernameToken)** — supports `PasswordDigest` and `PasswordText`
-  authentication with nonce replay detection and timestamp freshness checks.
-- **XSD structural validation** — required elements in the request body are validated against
-  the WSDL/XSD schema before the handler is called.
+- **WS-Security & HTTP Digest** — supports WS-Security `UsernameToken` (`PasswordDigest` and
+  `PasswordText`) with raw-byte nonce replay protection and `<wsu:Timestamp>` validation,
+  RFC 2617/7616 HTTP Digest (`MD5`/`SHA-256`, `qop="auth"`, `nc` monotonicity), and
+  per-operation `.operation_authorizer(...)` RBAC hooks.
+- **Recursive XSD 1.0 validation** — validates `minOccurs`/`maxOccurs`, `<xs:sequence>`
+  ordering, `xsi:nil`/`nillable`, required/prohibited/fixed attributes, nested types,
+  `<xs:simpleType>` facets, and built-in XSD 1.0 lexical types before the handler is called.
 
 ---
 
@@ -126,7 +128,23 @@ async fn main() {
   Timestamp freshness is enforced to ±300 s.
 - `.auth_bypass(["..."])` exempts named operations from the security header requirement
   (useful for clock-sync or discovery operations).
-- Operations with a missing or invalid `<wsse:Security>` header receive a `Sender` fault.
+- Operations with a missing or invalid `<wsse:Security>` header receive a `wsse:*` `Sender` fault.
+- Call `.http_digest_realm("MyRealm")` to also accept RFC 2617/7616 HTTP Digest (`MD5` and `SHA-256`)
+  using the same `.auth(...)` credential lookup, and `.operation_authorizer(|user, op| ...)` to
+  enforce per-operation access control.
+
+---
+
+## Specification Conformance & Verification
+
+- **Normative W3C XSD Oracle** (`tests/conformance_suite.rs` + `conformance/rtm.toml`): maps
+  normative SOAP 1.1/1.2, WS-Security, HTTP Digest, and XSD 1.0 clauses 1:1 to tests and
+  validates emitted SOAP 1.1 & 1.2 envelopes and faults directly against the official W3C
+  envelope XSDs via `xmllint` (hard-gated in CI with `REQUIRE_XMLLINT=1`).
+- **Formal Invariant & State-Machine Proofs** (`tests/formal_invariants.rs` + Kani harnesses):
+  property-based and state-machine proofs for XML 1.0 escaping safety, WS-Security nonce replay
+  resistance across Base64 padding variants, HTTP Digest `nc` monotonicity, and parser
+  panic-freedom, plus scheduled Kani bounded model checking.
 
 ---
 

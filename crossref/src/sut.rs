@@ -174,7 +174,8 @@ mod tests {
         let resp = sut
             .replay("/soap", body, "application/soap+xml; charset=utf-8")
             .await;
-        assert_eq!(resp.status, 500);
+        // SOAP 1.2 Part 2 Table 20: env:Sender faults return HTTP 400 Bad Request
+        assert_eq!(resp.status, 400);
         assert!(resp.body_utf8().contains("Fault"));
         assert!(resp.body_utf8().contains("required element"));
     }

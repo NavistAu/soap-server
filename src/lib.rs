@@ -68,10 +68,11 @@ pub(crate) mod xsd;
 
 pub mod fault;
 pub mod handler;
+pub mod http_digest;
 pub mod xml_escape;
 
 pub use crate::dispatch::{build_dispatch_table, DispatchTable};
-pub use crate::fault::{FaultCode, SoapFault};
+pub use crate::fault::{FaultCode, NotUnderstoodHeader, SoapFault, SoapSubcode};
 pub use crate::handler::{FnHandler, SoapHandler};
 pub use crate::server::{BuildError, FileWsdlLoader, ServerBuilder, SoapService};
 pub use crate::wsdl::parser::WsdlError;

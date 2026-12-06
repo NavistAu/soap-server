@@ -204,7 +204,27 @@ pub fn visit_complex_type(node: Node<'_, '_>) -> ComplexType {
             "sequence" => content = ComplexContent::Sequence(visit_sequence(child)),
             "all" => content = ComplexContent::All(visit_all(child)),
             "choice" => content = ComplexContent::Choice(visit_choice(child)),
-            "complexContent" => content = visit_complex_content(child),
+            "group" => {
+                if let Some(r) = child.attribute("ref") {
+                    let qname = resolve_qname(r, child);
+                    content = ComplexContent::Sequence(vec![XsdElement {
+                        name: None,
+                        type_ref: None,
+                        inline_type: None,
+                        min_occurs: parse_min_occurs(child),
+                        max_occurs: parse_max_occurs(child),
+                        nillable: false,
+                        default: None,
+                        fixed: None,
+                        ref_attr: Some(qname),
+                    }]);
+                }
+            }
+            "complexContent" => {
+                let (cc, cc_attrs) = visit_complex_content(child);
+                content = cc;
+                attributes.extend(cc_attrs);
+            }
             "simpleContent" => content = visit_simple_content(child),
             "attribute" => attributes.push(visit_attribute(child)),
             "attributeGroup" => {
@@ -240,43 +260,53 @@ pub fn visit_complex_type(node: Node<'_, '_>) -> ComplexType {
     }
 }
 
-/// Visit xs:complexContent → ComplexContent (ComplexExtension or ComplexRestriction).
-fn visit_complex_content(node: Node<'_, '_>) -> ComplexContent {
+/// Visit xs:complexContent → (ComplexContent, attributes declared on extension/restriction).
+fn visit_complex_content(node: Node<'_, '_>) -> (ComplexContent, Vec<XsdAttribute>) {
     for child in node.children().filter(|n| n.is_element()) {
         if child.tag_name().namespace() != Some(XS_NS) {
             continue;
         }
         match child.tag_name().name() {
             "extension" => {
-                let (base, inner_content) = visit_extension(child);
-                return ComplexContent::ComplexExtension {
-                    base,
-                    content: Box::new(inner_content),
-                };
+                let (base, inner_content, ext_attrs) = visit_extension_with_attrs(child);
+                return (
+                    ComplexContent::ComplexExtension {
+                        base,
+                        content: Box::new(inner_content),
+                    },
+                    ext_attrs,
+                );
             }
             "restriction" => {
                 if let Some(base_str) = child.attribute("base") {
                     let base = resolve_qname(base_str, child);
                     let inner_content = visit_complex_restriction_content(child);
-                    return ComplexContent::ComplexRestriction {
-                        base,
-                        content: Box::new(inner_content),
-                    };
+                    let mut rest_attrs = Vec::new();
+                    for attr_node in child.children().filter(|n| is_xs(*n, "attribute")) {
+                        rest_attrs.push(visit_attribute(attr_node));
+                    }
+                    return (
+                        ComplexContent::ComplexRestriction {
+                            base,
+                            content: Box::new(inner_content),
+                        },
+                        rest_attrs,
+                    );
                 }
             }
             _ => {}
         }
     }
-    ComplexContent::Empty
+    (ComplexContent::Empty, Vec::new())
 }
 
-/// Visit xs:simpleContent → ComplexContent::SimpleContent.
+/// Visit xs:simpleContent → ComplexContent::SimpleContent (supports extension & restriction).
 fn visit_simple_content(node: Node<'_, '_>) -> ComplexContent {
     for child in node.children().filter(|n| n.is_element()) {
         if child.tag_name().namespace() != Some(XS_NS) {
             continue;
         }
-        if child.tag_name().name() == "extension" {
+        if matches!(child.tag_name().name(), "extension" | "restriction") {
             if let Some(base_str) = child.attribute("base") {
                 let base = resolve_qname(base_str, child);
                 let mut attributes = Vec::new();
@@ -291,7 +321,13 @@ fn visit_simple_content(node: Node<'_, '_>) -> ComplexContent {
 }
 
 /// Visit xs:extension (for complexContent) → (base QName, inner ComplexContent).
+#[allow(dead_code)]
 pub fn visit_extension(node: Node<'_, '_>) -> (QName, ComplexContent) {
+    let (base, inner, _) = visit_extension_with_attrs(node);
+    (base, inner)
+}
+
+fn visit_extension_with_attrs(node: Node<'_, '_>) -> (QName, ComplexContent, Vec<XsdAttribute>) {
     let base = node
         .attribute("base")
         .map(|b| resolve_qname(b, node))
@@ -309,17 +345,24 @@ pub fn visit_extension(node: Node<'_, '_>) -> (QName, ComplexContent) {
             "all" => inner_content = ComplexContent::All(visit_all(child)),
             "choice" => inner_content = ComplexContent::Choice(visit_choice(child)),
             "attribute" => attributes.push(visit_attribute(child)),
+            "attributeGroup" => {
+                if let Some(r) = child.attribute("ref") {
+                    let qname = resolve_qname(r, child);
+                    attributes.push(XsdAttribute {
+                        name: None,
+                        type_ref: None,
+                        use_attr: AttributeUse::Optional,
+                        default: None,
+                        fixed: None,
+                        ref_attr: Some(qname),
+                    });
+                }
+            }
             _ => {}
         }
     }
 
-    // If extension has attributes, wrap them in the content by returning a ComplexExtension
-    // with a Sequence and leave the attributes at this level.
-    // The ComplexType visit will pick them up from the extension node's attributes list.
-    // For simplicity in pass 1, we return the content only — attributes are handled by caller.
-    let _ = attributes;
-
-    (base, inner_content)
+    (base, inner_content, attributes)
 }
 
 /// Visit restriction content inside xs:complexContent (structural content, not facets).
@@ -404,11 +447,50 @@ fn visit_particle_children(node: Node<'_, '_>) -> Vec<XsdElement> {
                     ref_attr: None,
                 });
             }
-            // Nested compositors — recursively collect
-            "sequence" => elements.extend(visit_sequence(child)),
-            "choice" => elements.extend(visit_choice(child)),
-            "all" => elements.extend(visit_all(child)),
-            _ => {} // annotation, group ref etc.
+            "group" => {
+                if let Some(r) = child.attribute("ref") {
+                    let qname = resolve_qname(r, child);
+                    elements.push(XsdElement {
+                        name: None,
+                        type_ref: None,
+                        inline_type: None,
+                        min_occurs: parse_min_occurs(child),
+                        max_occurs: parse_max_occurs(child),
+                        nillable: false,
+                        default: None,
+                        fixed: None,
+                        ref_attr: Some(qname),
+                    });
+                }
+            }
+            // Nested compositors: preserve optionality so flattening never falsely requires
+            // elements from an optional sequence/all (minOccurs="0") or from every branch of a choice.
+            "sequence" => {
+                let optional = parse_min_occurs(child) == 0;
+                for mut el in visit_sequence(child) {
+                    if optional {
+                        el.min_occurs = 0;
+                    }
+                    elements.push(el);
+                }
+            }
+            "choice" => {
+                // Branches of a nested choice are mutually exclusive — never individually required.
+                for mut el in visit_choice(child) {
+                    el.min_occurs = 0;
+                    elements.push(el);
+                }
+            }
+            "all" => {
+                let optional = parse_min_occurs(child) == 0;
+                for mut el in visit_all(child) {
+                    if optional {
+                        el.min_occurs = 0;
+                    }
+                    elements.push(el);
+                }
+            }
+            _ => {}
         }
     }
     elements
@@ -423,7 +505,7 @@ pub fn visit_element(node: Node<'_, '_>) -> XsdElement {
     let max_occurs = parse_max_occurs(node);
     let nillable = node
         .attribute("nillable")
-        .map(|v| v == "true")
+        .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
     let default = node.attribute("default").map(|s| s.to_string());
     let fixed = node.attribute("fixed").map(|s| s.to_string());

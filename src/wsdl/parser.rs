@@ -156,21 +156,22 @@ fn parse_message(node: roxmltree::Node) -> Result<Message, WsdlError> {
 /// Parse a <wsdl:part> element.
 fn parse_message_part(
     node: roxmltree::Node,
-    parent: roxmltree::Node,
+    _parent: roxmltree::Node,
 ) -> Result<MessagePart, WsdlError> {
     let name = node
         .attribute("name")
         .ok_or_else(|| WsdlError::MissingAttribute("part/@name".to_string()))?
         .to_string();
 
+    // Resolve QNames against `node` (<wsdl:part>) so xmlns declarations on <part> work.
     let element = node
         .attribute("element")
-        .map(|v| resolve_qname_str(v, parent))
+        .map(|v| resolve_qname_str(v, node))
         .transpose()?;
 
     let type_ref = node
         .attribute("type")
-        .map(|v| resolve_qname_str(v, parent))
+        .map(|v| resolve_qname_str(v, node))
         .transpose()?;
 
     Ok(MessagePart {
@@ -287,6 +288,8 @@ fn parse_binding(node: roxmltree::Node) -> Result<Binding, WsdlError> {
 
     let mut operations: Vec<BindingOperation> = Vec::new();
 
+    // Pass 1: find <soap:binding> / <soap12:binding> first so soap_version is known
+    // regardless of child element ordering inside <wsdl:binding>.
     for child in node.children().filter(|n| n.is_element()) {
         let child_ns = child.tag_name().namespace().unwrap_or("");
         let child_local = child.tag_name().name();
@@ -308,13 +311,20 @@ fn parse_binding(node: roxmltree::Node) -> Result<Binding, WsdlError> {
                     .unwrap_or(SOAP_HTTP_TRANSPORT)
                     .to_string();
             }
-            ("operation", WSDL_NS) => {
-                operations.push(parse_binding_operation(
-                    child,
-                    soap_binding.soap_version.clone(),
-                )?);
-            }
             _ => {}
+        }
+    }
+
+    // Pass 2: parse <wsdl:operation> children using the detected soap_version.
+    for child in node.children().filter(|n| n.is_element()) {
+        let child_ns = child.tag_name().namespace().unwrap_or("");
+        let child_local = child.tag_name().name();
+
+        if child_local == "operation" && child_ns == WSDL_NS {
+            operations.push(parse_binding_operation(
+                child,
+                soap_binding.soap_version.clone(),
+            )?);
         }
     }
 
@@ -345,11 +355,13 @@ fn parse_binding_operation(
         .to_string();
 
     let mut soap_action = String::new();
+    let mut style: Option<BindingStyle> = None;
     let mut input = BindingMessage {
         body: SoapBody {
             use_attr: UseStyle::Literal,
             namespace: None,
             encoding_style: None,
+            parts: None,
         },
         headers: Vec::new(),
     };
@@ -358,6 +370,7 @@ fn parse_binding_operation(
             use_attr: UseStyle::Literal,
             namespace: None,
             encoding_style: None,
+            parts: None,
         },
         headers: Vec::new(),
     };
@@ -374,6 +387,12 @@ fn parse_binding_operation(
         match (child_local, child_ns) {
             ("operation", ns) if ns == soap_op_ns => {
                 soap_action = child.attribute("soapAction").unwrap_or("").to_string();
+                if let Some(s) = child.attribute("style") {
+                    style = Some(match s {
+                        "rpc" => BindingStyle::Rpc,
+                        _ => BindingStyle::Document,
+                    });
+                }
             }
             ("input", WSDL_NS) => {
                 input = parse_binding_message(child, soap_op_ns)?;
@@ -388,6 +407,7 @@ fn parse_binding_operation(
     Ok(BindingOperation {
         name,
         soap_action,
+        style,
         input,
         output,
     })
@@ -402,6 +422,7 @@ fn parse_binding_message(
         use_attr: UseStyle::Literal,
         namespace: None,
         encoding_style: None,
+        parts: None,
     };
     let mut headers: Vec<SoapHeader> = Vec::new();
 
@@ -418,6 +439,11 @@ fn parse_binding_message(
                     };
                     body.namespace = child.attribute("namespace").map(|s| s.to_string());
                     body.encoding_style = child.attribute("encodingStyle").map(|s| s.to_string());
+                    body.parts = child.attribute("parts").map(|p| {
+                        p.split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    });
                 }
                 "header" => {
                     if let (Some(msg_str), Some(part)) =
@@ -501,22 +527,20 @@ fn resolve_qname_str(qname_str: &str, context_node: roxmltree::Node) -> Result<Q
     }
 }
 
-/// Serialize a roxmltree::Node back to an XML string (best-effort, for schema extraction).
+/// Serialize a roxmltree::Node back to a well-formed standalone XML string for schema extraction.
 fn node_to_string(node: roxmltree::Node) -> String {
     let mut out = String::new();
-    serialize_node(node, &mut out);
+    serialize_node(node, &mut out, true);
     out
 }
 
-fn serialize_node(node: roxmltree::Node, out: &mut String) {
+fn serialize_node(node: roxmltree::Node, out: &mut String, is_root: bool) {
     if node.is_element() {
         let tag_name = node.tag_name();
         let local = tag_name.name();
         let ns_uri = tag_name.namespace().unwrap_or("");
 
         // Find the prefix for this element's namespace so we emit a qualified name.
-        // This is needed because the serialized fragment must be parseable standalone —
-        // the parent document's default namespace (e.g. WSDL namespace) must not bleed in.
         let prefix = find_prefix_for_ns(node, ns_uri);
         let qualified_name = match &prefix {
             Some(p) if !p.is_empty() => format!("{p}:{local}"),
@@ -526,31 +550,67 @@ fn serialize_node(node: roxmltree::Node, out: &mut String) {
         out.push('<');
         out.push_str(&qualified_name);
 
-        // Emit namespace declarations (only those declared on THIS node to avoid duplication)
+        // Emit namespace declarations:
+        // - On the root `<xs:schema>` element, emit all in-scope namespaces EXCEPT an inherited
+        //   default `xmlns="http://schemas.xmlsoap.org/wsdl/"` (which would pollute unprefixed
+        //   QNames inside the schema).
+        // - On descendant elements, emit only declarations that differ from the parent's scope.
+        let mut emitted_prefixes: std::collections::HashSet<Option<&str>> =
+            std::collections::HashSet::new();
         for ns in node.namespaces() {
-            match ns.name() {
-                Some(p) => {
-                    out.push_str(&format!(" xmlns:{}=\"{}\"", p, ns.uri()));
-                }
-                None => {
-                    out.push_str(&format!(" xmlns=\"{}\"", ns.uri()));
+            let p_key = ns.name();
+            if !emitted_prefixes.insert(p_key) {
+                continue;
+            }
+            if p_key.is_none() && ns.uri() == WSDL_NS && ns_uri != WSDL_NS {
+                // Do not leak parent <wsdl:definitions xmlns="http://schemas.xmlsoap.org/wsdl/">
+                // into an inline <xs:schema>.
+                continue;
+            }
+            let should_emit = if is_root {
+                true
+            } else {
+                node.parent_element()
+                    .and_then(|parent| parent.lookup_namespace_uri(p_key))
+                    != Some(ns.uri())
+            };
+            if should_emit {
+                let uri_esc = crate::xml_escape::escape_attr(ns.uri());
+                match p_key {
+                    Some(p) => out.push_str(&format!(" xmlns:{p}=\"{uri_esc}\"")),
+                    None => out.push_str(&format!(" xmlns=\"{uri_esc}\"")),
                 }
             }
         }
 
-        // Emit attributes
+        // Emit attributes with proper namespace prefixes and XML escaping.
         for attr in node.attributes() {
             out.push(' ');
-            out.push_str(attr.name());
+            if let Some(attr_ns) = attr.namespace() {
+                if attr_ns == "http://www.w3.org/XML/1998/namespace" {
+                    out.push_str("xml:");
+                    out.push_str(attr.name());
+                } else if let Some(p) = find_prefix_for_ns(node, attr_ns) {
+                    if !p.is_empty() {
+                        out.push_str(&p);
+                        out.push(':');
+                    }
+                    out.push_str(attr.name());
+                } else {
+                    out.push_str(attr.name());
+                }
+            } else {
+                out.push_str(attr.name());
+            }
             out.push_str("=\"");
-            out.push_str(attr.value());
+            out.push_str(&crate::xml_escape::escape_attr(attr.value()));
             out.push('"');
         }
 
         if node.has_children() {
             out.push('>');
             for child in node.children() {
-                serialize_node(child, out);
+                serialize_node(child, out, false);
             }
             out.push_str("</");
             out.push_str(&qualified_name);
@@ -560,7 +620,7 @@ fn serialize_node(node: roxmltree::Node, out: &mut String) {
         }
     } else if node.is_text() {
         if let Some(text) = node.text() {
-            out.push_str(text);
+            out.push_str(&crate::xml_escape::escape_text(text));
         }
     }
 }

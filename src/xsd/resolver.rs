@@ -36,13 +36,44 @@ struct FlatTypeMap {
 ///
 /// `already_loaded` is keyed by schema location string; it prevents loading the same schema
 /// twice even when referenced from multiple locations (diamond import pattern).
+#[allow(dead_code)]
 pub fn resolve_schema(
     raw: RawSchema,
     loader: &dyn SchemaLoader,
     already_loaded: &mut HashMap<String, ()>,
 ) -> Result<TypeRegistry, SchemaError> {
-    // Step 1: collect all raw schemas (root + imports + includes), deduplicating by location.
-    let flat = collect_all_schemas(raw, loader, already_loaded)?;
+    resolve_schemas(vec![raw], loader, already_loaded)
+}
+
+/// Resolve multiple RawSchemas together (e.g. multiple inline `<xs:schema>` blocks in `<wsdl:types>`)
+/// into a single unified TypeRegistry so cross-schema references resolve cleanly.
+pub fn resolve_schemas(
+    raw_schemas: Vec<RawSchema>,
+    loader: &dyn SchemaLoader,
+    already_loaded: &mut HashMap<String, ()>,
+) -> Result<TypeRegistry, SchemaError> {
+    // Step 1: collect all raw schemas (roots + imports + includes), deduplicating by location.
+    let mut flat = FlatTypeMap {
+        types: HashMap::new(),
+        attribute_groups: HashMap::new(),
+        groups: HashMap::new(),
+        elements: HashMap::new(),
+    };
+    for raw in raw_schemas {
+        let partial = collect_all_schemas(raw, loader, already_loaded)?;
+        for (k, v) in partial.types {
+            flat.types.entry(k).or_insert(v);
+        }
+        for (k, v) in partial.attribute_groups {
+            flat.attribute_groups.entry(k).or_insert(v);
+        }
+        for (k, v) in partial.groups {
+            flat.groups.entry(k).or_insert(v);
+        }
+        for (k, v) in partial.elements {
+            flat.elements.entry(k).or_insert(v);
+        }
+    }
 
     // Step 2: resolve all types in the flat map into a TypeRegistry.
     let mut registry = TypeRegistry::new();
@@ -86,21 +117,18 @@ pub fn resolve_schema(
             continue;
         }
         if let Some(inline) = &xsd_elem.inline_type {
-            // The inline type may itself reference named types; resolve it using the same
-            // flat map so that extensions/restrictions chain correctly.
-            if let crate::xsd::types::XsdType::Complex(raw_ct) = inline.as_ref() {
-                let mut resolving = HashSet::new();
-                // Use a shared resolved map that already has all named types resolved above.
-                // Build a fresh per-element resolved map to avoid contaminating the main one.
-                let mut elem_resolved: HashMap<QName, ComplexType> = HashMap::new();
-                match resolve_complex_type(raw_ct, &flat, &mut elem_resolved, &mut resolving) {
-                    Ok(ct) => {
+            match inline.as_ref() {
+                crate::xsd::types::XsdType::Complex(raw_ct) => {
+                    let mut resolving = HashSet::new();
+                    let mut elem_resolved: HashMap<QName, ComplexType> = HashMap::new();
+                    if let Ok(ct) =
+                        resolve_complex_type(raw_ct, &flat, &mut elem_resolved, &mut resolving)
+                    {
                         registry.insert(elem_qname.clone(), XsdType::Complex(Box::new(ct)));
                     }
-                    Err(_) => {
-                        // Inline type resolution failed — skip; validation will get None from
-                        // the registry and the caller handles fail-closed logic.
-                    }
+                }
+                crate::xsd::types::XsdType::Simple(raw_st) => {
+                    registry.insert(elem_qname.clone(), XsdType::Simple(raw_st.clone()));
                 }
             }
         }
@@ -227,10 +255,19 @@ fn resolve_complex_type(
     let content = resolve_content(&raw.content, flat, resolved, resolving)?;
     let attributes = resolve_attributes(&raw.attributes, flat);
 
+    // Inherit base attributes for ComplexExtension (XSD 1.0 Part 1 §3.4.2).
+    let mut all_attributes = Vec::new();
+    if let ComplexContent::ComplexExtension { base, .. } = &raw.content {
+        if let Ok(base_ct) = resolve_named_type(base, flat, resolved, resolving) {
+            all_attributes.extend(base_ct.attributes);
+        }
+    }
+    all_attributes.extend(attributes);
+
     Ok(ComplexType {
         name: raw.name.clone(),
         content,
-        attributes,
+        attributes: all_attributes,
     })
 }
 
@@ -250,15 +287,24 @@ fn resolve_content(
             let base_ct = resolve_named_type(base, flat, resolved, resolving)?;
 
             // Get all elements from the base type (ancestor elements first).
+            // If the base content was a Choice, its branches are mutually exclusive — mark
+            // min_occurs = 0 before concatenating into a Sequence so we never falsely require all branches.
             let mut all_elements = extract_elements(&base_ct.content);
+            if matches!(base_ct.content, ComplexContent::Choice(_)) {
+                for el in &mut all_elements {
+                    el.min_occurs = 0;
+                }
+            }
 
             // Resolve child content and append after base elements.
             let child_resolved = resolve_content(child_content, flat, resolved, resolving)?;
-            let child_elements = extract_elements(&child_resolved);
+            let mut child_elements = extract_elements(&child_resolved);
+            if matches!(child_resolved, ComplexContent::Choice(_)) {
+                for el in &mut child_elements {
+                    el.min_occurs = 0;
+                }
+            }
             all_elements.extend(child_elements);
-
-            // Note: extension-level attributes are part of the raw ComplexType.attributes field,
-            // which is handled at the outer resolve_complex_type level.
 
             Ok(ComplexContent::Sequence(all_elements))
         }
@@ -310,12 +356,23 @@ fn extract_elements(content: &ComplexContent) -> Vec<XsdElement> {
 }
 
 /// Resolve a list of elements, inlining xs:group refs and resolving xs:element refs.
-#[allow(clippy::only_used_in_recursion)]
 fn resolve_element_list(
     elements: &[XsdElement],
     flat: &FlatTypeMap,
     resolved: &mut HashMap<QName, ComplexType>,
     resolving: &mut HashSet<QName>,
+) -> Result<Vec<XsdElement>, SchemaError> {
+    let mut visited_groups = HashSet::new();
+    resolve_element_list_inner(elements, flat, resolved, resolving, &mut visited_groups)
+}
+
+#[allow(clippy::only_used_in_recursion)]
+fn resolve_element_list_inner(
+    elements: &[XsdElement],
+    flat: &FlatTypeMap,
+    resolved: &mut HashMap<QName, ComplexType>,
+    resolving: &mut HashSet<QName>,
+    visited_groups: &mut HashSet<QName>,
 ) -> Result<Vec<XsdElement>, SchemaError> {
     let mut result = Vec::new();
 
@@ -326,31 +383,47 @@ fn resolve_element_list(
             continue;
         }
 
-        // Check for xs:group ref= (stored as element with name __group__:<qname> by convention,
-        // OR detected via ref_attr pointing to a Group in flat.groups).
-        if let Some(ref group_qname) = el.ref_attr {
-            if flat.groups.contains_key(group_qname) {
-                // Inline the group's content.
-                let group = &flat.groups[group_qname];
+        if let Some(ref ref_qname) = el.ref_attr {
+            if flat.groups.contains_key(ref_qname) {
+                if !visited_groups.insert(ref_qname.clone()) {
+                    continue; // Guard against circular group references
+                }
+                let group = &flat.groups[ref_qname];
+                let is_choice =
+                    matches!(group.content, crate::xsd::elements::GroupContent::Choice(_));
                 let group_elements = match &group.content {
                     crate::xsd::elements::GroupContent::Sequence(els) => els.clone(),
                     crate::xsd::elements::GroupContent::All(els) => els.clone(),
                     crate::xsd::elements::GroupContent::Choice(els) => els.clone(),
                 };
-                let inlined = resolve_element_list(&group_elements, flat, resolved, resolving)?;
+                let mut inlined = resolve_element_list_inner(
+                    &group_elements,
+                    flat,
+                    resolved,
+                    resolving,
+                    visited_groups,
+                )?;
+                visited_groups.remove(ref_qname);
+                if el.min_occurs == 0 || is_choice {
+                    for item in &mut inlined {
+                        item.min_occurs = 0;
+                    }
+                }
                 result.extend(inlined);
                 continue;
             }
 
-            // xs:element ref= — resolve to the global element definition.
-            if let Some(global_el) = flat.elements.get(group_qname) {
-                result.push(global_el.clone());
+            // xs:element ref= — resolve to global element definition while preserving
+            // local particle occurrence constraints (XSD 1.0 Part 1 §3.3.2).
+            if let Some(global_el) = flat.elements.get(ref_qname) {
+                let mut resolved_el = global_el.clone();
+                resolved_el.min_occurs = el.min_occurs;
+                resolved_el.max_occurs = el.max_occurs.clone();
+                result.push(resolved_el);
                 continue;
             }
 
             // Unknown element ref (e.g., from an external/unloaded schema like xop:Include).
-            // Skip it — unresolvable references are treated as optional/opaque for dispatch
-            // purposes. The validate_request step will not fail on unknown types.
             continue;
         }
 
@@ -366,8 +439,9 @@ fn resolve_attributes(attrs: &[XsdAttribute], flat: &FlatTypeMap) -> Vec<XsdAttr
     for attr in attrs {
         if let Some(ref ag_ref) = attr.ref_attr {
             if let Some(ag) = flat.attribute_groups.get(ag_ref) {
-                // Inline the attribute group's attributes (recursively expand nested groups).
-                let expanded = expand_attribute_group(ag, flat);
+                let mut visited = HashSet::new();
+                visited.insert(ag_ref.clone());
+                let expanded = expand_attribute_group(ag, flat, &mut visited);
                 result.extend(expanded);
                 continue;
             }
@@ -377,15 +451,19 @@ fn resolve_attributes(attrs: &[XsdAttribute], flat: &FlatTypeMap) -> Vec<XsdAttr
     result
 }
 
-/// Recursively expand an attribute group into a flat list of attributes.
+/// Recursively expand an attribute group into a flat list of attributes (with cycle guard).
 fn expand_attribute_group(
     ag: &crate::xsd::elements::AttributeGroup,
     flat: &FlatTypeMap,
+    visited: &mut HashSet<QName>,
 ) -> Vec<XsdAttribute> {
     let mut result = ag.attributes.clone();
     for nested_ref in &ag.attribute_groups {
-        if let Some(nested_ag) = flat.attribute_groups.get(nested_ref) {
-            result.extend(expand_attribute_group(nested_ag, flat));
+        if visited.insert(nested_ref.clone()) {
+            if let Some(nested_ag) = flat.attribute_groups.get(nested_ref) {
+                result.extend(expand_attribute_group(nested_ag, flat, visited));
+            }
+            visited.remove(nested_ref);
         }
     }
     result

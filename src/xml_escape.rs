@@ -16,20 +16,38 @@
 //! escaped representation, or it must supply the literal XML via a wrapper
 //! element and bypass this helper.
 
-/// Escape a string for use in XML text content (`&`, `<`, `>`, `"`, `'`).
+/// Returns `true` if `c` is a valid XML 1.0 `Char` (W3C XML 1.0 §2.2 production `[2]`).
 ///
-/// Uses [`quick_xml::escape::escape`] which covers all five XML special chars,
-/// producing `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;` as needed.
-pub fn escape_text(s: &str) -> String {
-    quick_xml::escape::escape(s).into_owned()
+/// Valid XML 1.0 characters are:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+#[inline]
+fn is_valid_xml10_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
 }
 
-/// Escape a string for use in an XML attribute value (`&`, `<`, `>`, `"`, `'`).
-///
-/// Identical to [`escape_text`] — both `"` and `'` are escaped so the result
-/// is safe inside either single- or double-quoted attribute values.
+/// Strip characters illegal in XML 1.0 before escaping special markup characters.
+fn sanitize_and_escape(s: &str) -> String {
+    if s.chars().all(is_valid_xml10_char) {
+        quick_xml::escape::escape(s).into_owned()
+    } else {
+        let cleaned: String = s.chars().filter(|&c| is_valid_xml10_char(c)).collect();
+        quick_xml::escape::escape(&cleaned).into_owned()
+    }
+}
+
+/// Escape a string for use in XML text content (`&`, `<`, `>`, `"`, `'`) and strip
+/// characters illegal in XML 1.0 (e.g. NUL and C0 control chars other than TAB/LF/CR).
+pub fn escape_text(s: &str) -> String {
+    sanitize_and_escape(s)
+}
+
+/// Escape a string for use in an XML attribute value (`&`, `<`, `>`, `"`, `'`) and strip
+/// characters illegal in XML 1.0.
 pub fn escape_attr(s: &str) -> String {
-    quick_xml::escape::escape(s).into_owned()
+    sanitize_and_escape(s)
 }
 
 #[cfg(test)]
@@ -80,5 +98,29 @@ mod tests {
     #[test]
     fn escape_attr_single_quote() {
         assert_eq!(escape_attr("it's"), "it&apos;s");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_escape_text_and_attr_xml10_safety() {
+        let c: char = kani::any();
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+
+        let esc_t = escape_text(s);
+        for out in esc_t.chars() {
+            assert!(is_valid_xml10_char(out));
+            assert!(out != '<' && out != '>');
+        }
+
+        let esc_a = escape_attr(s);
+        for out in esc_a.chars() {
+            assert!(is_valid_xml10_char(out));
+            assert!(out != '<' && out != '>' && out != '"');
+        }
     }
 }
