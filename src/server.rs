@@ -21,6 +21,9 @@ use crate::envelope::{
 };
 use crate::fault::{NotUnderstoodHeader, SoapFault};
 use crate::handler::SoapHandler;
+use crate::http_digest::{
+    validate_digest_authorization, www_authenticate_header, HttpDigestNonceStore,
+};
 use crate::qname::QName;
 use crate::wsdl::definitions::SoapVersion;
 use crate::wsdl::resolver::{
@@ -38,8 +41,10 @@ const DEFAULT_TIMESTAMP_TOLERANCE_SECS: i64 = 300;
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SOAP12_ENV_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
 
-/// Authentication function type: takes a raw Authorization header value and returns a username if valid.
+/// Authentication function type: takes a username and returns the stored plaintext password if valid.
 type AuthFn = Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync + 'static>>;
+/// Per-operation authorization callback: `(username, operation_name) -> Result<(), SoapFault>`.
+type AuthzFn = Option<Arc<dyn Fn(&str, &str) -> Result<(), SoapFault> + Send + Sync + 'static>>;
 
 // ── ServerBuilder ─────────────────────────────────────────────────────────────
 
@@ -51,6 +56,8 @@ pub struct ServerBuilder {
     handlers: HashMap<String, Arc<dyn SoapHandler>>,
     default_handler: Option<Arc<dyn SoapHandler>>,
     auth_fn: AuthFn,
+    authz_fn: AuthzFn,
+    http_digest_realm: Option<String>,
     auth_bypass: HashSet<String>,
     mount_path: String,
     timestamp_tolerance_secs: i64,
@@ -68,6 +75,8 @@ impl ServerBuilder {
             handlers: HashMap::new(),
             default_handler: None,
             auth_fn: None,
+            authz_fn: None,
+            http_digest_realm: None,
             auth_bypass: HashSet::new(),
             mount_path: "/soap".to_string(),
             timestamp_tolerance_secs: DEFAULT_TIMESTAMP_TOLERANCE_SECS,
@@ -170,6 +179,25 @@ impl ServerBuilder {
     /// `env:VersionMismatch` fault and `<env:Upgrade>` header).
     pub fn require_soap12(mut self) -> Self {
         self.require_soap12 = true;
+        self
+    }
+
+    /// Enable HTTP Digest Authentication (RFC 2617 / RFC 7616) alongside WS-Security using
+    /// the given realm string (e.g., `"ONVIF"`). Uses the same credential lookup configured
+    /// via [`auth`](Self::auth).
+    pub fn http_digest_realm(mut self, realm: impl Into<String>) -> Self {
+        self.http_digest_realm = Some(realm.into());
+        self
+    }
+
+    /// Configure a per-operation authorization callback invoked after a user has been
+    /// authenticated (via WS-Security or HTTP Digest). Receives `(username, operation_name)`
+    /// and returns `Ok(())` to allow or `Err(SoapFault)` to reject (e.g. ONVIF `ter:NotAuthorized`).
+    pub fn operation_authorizer<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, &str) -> Result<(), SoapFault> + Send + Sync + 'static,
+    {
+        self.authz_fn = Some(Arc::new(f));
         self
     }
 
@@ -358,7 +386,10 @@ impl ServerBuilder {
             type_registry,
             wsdl_raw: Arc::new(wsdl_bytes),
             auth_fn: self.auth_fn,
+            authz_fn: self.authz_fn,
+            http_digest_realm: self.http_digest_realm,
             nonce_cache: Arc::new(Mutex::new(RotatingNonceCache::new(nonce_half_window))),
+            digest_nonce_store: Arc::new(Mutex::new(HttpDigestNonceStore::default())),
             timestamp_tolerance_secs: self.timestamp_tolerance_secs,
             mount_path: self.mount_path,
             max_body_bytes: self.max_body_bytes,
@@ -469,7 +500,10 @@ pub struct SoapService {
     type_registry: Arc<TypeRegistry>,
     wsdl_raw: Arc<Vec<u8>>,
     auth_fn: AuthFn,
+    authz_fn: AuthzFn,
+    http_digest_realm: Option<String>,
     nonce_cache: Arc<Mutex<RotatingNonceCache>>,
+    digest_nonce_store: Arc<Mutex<HttpDigestNonceStore>>,
     timestamp_tolerance_secs: i64,
     mount_path: String,
     max_body_bytes: usize,
@@ -714,32 +748,74 @@ async fn handle_soap_post(
     };
 
     let mut wsse_understood = false;
+    let mut authenticated_user: Option<String> = None;
 
     if let (true, Some(auth_fn)) = (entry.auth_required, svc.auth_fn.as_ref()) {
-        match security_block {
-            None => {
-                return fault_response(
-                    SoapFault::wsse(
-                        "InvalidSecurity",
-                        "WS-Security header required but not provided",
-                    ),
-                    envelope.soap_version.clone(),
-                );
-            }
-            Some(sec) => {
-                let mut nonce_cache = svc.nonce_cache.lock().await;
-                let now = Utc::now();
-                if let Err(fault) = validate_username_token(
-                    &sec.raw,
-                    auth_fn.as_ref(),
-                    &mut nonce_cache,
-                    svc.timestamp_tolerance_secs,
-                    now,
-                ) {
-                    return fault_response(fault, envelope.soap_version.clone());
+        if let Some(sec) = security_block {
+            let mut nonce_cache = svc.nonce_cache.lock().await;
+            let now = Utc::now();
+            match validate_username_token(
+                &sec.raw,
+                auth_fn.as_ref(),
+                &mut nonce_cache,
+                svc.timestamp_tolerance_secs,
+                now,
+            ) {
+                Ok(username) => {
+                    authenticated_user = Some(username);
+                    wsse_understood = true;
                 }
-                wsse_understood = true;
+                Err(fault) => return fault_response(fault, envelope.soap_version.clone()),
             }
+        } else if let (Some(realm), Some(auth_hdr)) = (
+            svc.http_digest_realm.as_deref(),
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+        ) {
+            let mut store = svc.digest_nonce_store.lock().await;
+            match validate_digest_authorization(
+                auth_hdr,
+                "POST",
+                realm,
+                auth_fn.as_ref(),
+                &mut store,
+            ) {
+                Ok(username) => {
+                    authenticated_user = Some(username);
+                }
+                Err(failure) => {
+                    let fresh_nonce = store.issue_nonce();
+                    let www_auth = www_authenticate_header(realm, &fresh_nonce, failure.stale);
+                    let fault = SoapFault::wsse(
+                        "FailedAuthentication",
+                        "HTTP Digest authentication failed",
+                    )
+                    .with_http_status(401);
+                    let mut resp = fault_response(fault, envelope.soap_version.clone());
+                    if let Ok(val) = axum::http::HeaderValue::from_str(&www_auth) {
+                        resp.headers_mut()
+                            .insert(axum::http::header::WWW_AUTHENTICATE, val);
+                    }
+                    return resp;
+                }
+            }
+        } else {
+            let mut resp = fault_response(
+                SoapFault::wsse(
+                    "InvalidSecurity",
+                    "WS-Security header required but not provided",
+                ),
+                envelope.soap_version.clone(),
+            );
+            if let Some(realm) = svc.http_digest_realm.as_deref() {
+                let mut store = svc.digest_nonce_store.lock().await;
+                let fresh_nonce = store.issue_nonce();
+                let www_auth = www_authenticate_header(realm, &fresh_nonce, false);
+                if let Ok(val) = axum::http::HeaderValue::from_str(&www_auth) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::WWW_AUTHENTICATE, val);
+                }
+            }
+            return resp;
         }
     } else if let Some(sec) = security_block {
         // Even on auth-bypassed operations, if a targeted <wsse:Security> header is present
@@ -753,6 +829,13 @@ async fn handle_soap_post(
                 return fault_response(fault, envelope.soap_version.clone());
             }
             wsse_understood = true;
+        }
+    }
+
+    // Step 5b: Per-operation authorization (e.g. ONVIF Access Classes).
+    if let (Some(ref username), Some(ref authz_fn)) = (authenticated_user, &svc.authz_fn) {
+        if let Err(fault) = authz_fn(username, &entry.operation_name) {
+            return fault_response(fault, envelope.soap_version.clone());
         }
     }
 

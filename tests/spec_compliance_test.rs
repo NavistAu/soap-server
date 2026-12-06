@@ -279,3 +279,129 @@ fn nested_soap12_subcode_serializes_correctly() {
     assert!(xml.contains("ter:NoProfile"), "got: {xml}");
     assert!(xml.contains("<env:Subcode>"), "got: {xml}");
 }
+
+#[tokio::test]
+async fn http_digest_auth_and_operation_authorizer_work_end_to_end() {
+    let svc = ServerBuilder::from_wsdl_bytes(SPEC_WSDL)
+        .handler(
+            "Echo",
+            FnHandler::new(|_b: Bytes| async move {
+                Ok::<Bytes, SoapFault>(Bytes::from_static(
+                    br#"<tns:EchoResponse xmlns:tns="http://example.com/spec"><tns:out>ok</tns:out></tns:EchoResponse>"#,
+                ))
+            }),
+        )
+        .handler(
+            "Notify",
+            FnHandler::new(|_b: Bytes| async move { Ok::<Bytes, SoapFault>(Bytes::new()) }),
+        )
+        .auth(|u| match u {
+            "admin" => Some("secret".to_string()),
+            "viewer" => Some("viewpw".to_string()),
+            _ => None,
+        })
+        .http_digest_realm("ONVIF")
+        .operation_authorizer(|user, op| {
+            if user == "viewer" && op == "Echo" {
+                Err(SoapFault::sender("Not authorized"))
+            } else {
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let server = TestServer::new(svc.into_router());
+    let req_xml = r#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope">
+        <env:Body><tns:Echo xmlns:tns="http://example.com/spec"><tns:Text>hi</tns:Text></tns:Echo></env:Body>
+    </env:Envelope>"#;
+
+    // 1. Unauthenticated request receives WWW-Authenticate: Digest challenge
+    let res1 = server
+        .post("/soap")
+        .content_type("application/soap+xml; charset=utf-8")
+        .bytes(Bytes::from(req_xml))
+        .await;
+    assert_eq!(res1.status_code(), 400);
+    let www_auth = res1
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(www_auth.contains("Digest realm=\"ONVIF\""), "{www_auth}");
+
+    // Extract server-issued nonce from challenge
+    let nonce = www_auth
+        .split("nonce=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    // 2. Valid HTTP Digest for admin succeeds with 200
+    let digest = soap_server::http_digest::compute_digest_response(
+        "SHA-256",
+        "admin",
+        "ONVIF",
+        "secret",
+        "POST",
+        "/soap",
+        nonce,
+        Some("auth"),
+        Some("00000001"),
+        Some("abcdef01"),
+    )
+    .unwrap();
+    let auth_hdr = format!(
+        "Digest username=\"admin\", realm=\"ONVIF\", nonce=\"{nonce}\", uri=\"/soap\", qop=auth, nc=00000001, cnonce=\"abcdef01\", response=\"{digest}\", algorithm=SHA-256"
+    );
+    let res2 = server
+        .post("/soap")
+        .content_type("application/soap+xml; charset=utf-8")
+        .add_header("authorization", &auth_hdr)
+        .bytes(Bytes::from(req_xml))
+        .await;
+    assert_eq!(res2.status_code(), 200, "{}", res2.text());
+
+    // 3. Valid HTTP Digest for viewer is rejected by operation_authorizer
+    let digest_v = soap_server::http_digest::compute_digest_response(
+        "MD5",
+        "viewer",
+        "ONVIF",
+        "viewpw",
+        "POST",
+        "/soap",
+        nonce,
+        Some("auth"),
+        Some("00000002"),
+        Some("abcdef02"),
+    )
+    .unwrap();
+    let auth_hdr_v = format!(
+        "Digest username=\"viewer\", realm=\"ONVIF\", nonce=\"{nonce}\", uri=\"/soap\", qop=auth, nc=00000002, cnonce=\"abcdef02\", response=\"{digest_v}\", algorithm=MD5"
+    );
+    let res3 = server
+        .post("/soap")
+        .content_type("application/soap+xml; charset=utf-8")
+        .add_header("authorization", &auth_hdr_v)
+        .bytes(Bytes::from(req_xml))
+        .await;
+    assert_eq!(res3.status_code(), 400);
+    assert!(res3.text().contains("Not authorized"));
+
+    // 4. Invalid HTTP Digest password returns 401 Unauthorized + WWW-Authenticate
+    let bad_hdr = format!(
+        "Digest username=\"admin\", realm=\"ONVIF\", nonce=\"{nonce}\", uri=\"/soap\", qop=auth, nc=00000003, cnonce=\"abcdef03\", response=\"00000000000000000000000000000000\", algorithm=MD5"
+    );
+    let res4 = server
+        .post("/soap")
+        .content_type("application/soap+xml; charset=utf-8")
+        .add_header("authorization", &bad_hdr)
+        .bytes(Bytes::from(req_xml))
+        .await;
+    assert_eq!(res4.status_code(), 401);
+    assert!(res4.headers().get("www-authenticate").is_some());
+}

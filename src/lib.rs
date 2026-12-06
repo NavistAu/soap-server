@@ -68,6 +68,7 @@ pub(crate) mod xsd;
 
 pub mod fault;
 pub mod handler;
+pub mod http_digest;
 pub mod xml_escape;
 
 pub use crate::dispatch::{build_dispatch_table, DispatchTable};

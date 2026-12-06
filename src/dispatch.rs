@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 /// A single routing entry — holds the handler plus metadata needed by the pipeline.
 pub struct DispatchEntry {
+    /// The WSDL operation name (e.g. `"GetDeviceInformation"`).
+    pub operation_name: String,
     pub handler: Arc<dyn SoapHandler>,
     /// Whether this operation requires authentication (controlled by auth_bypass set at startup).
     pub auth_required: bool,
@@ -277,6 +279,7 @@ fn build_dispatch_table_from_ops(
         let is_one_way = is_operation_one_way(resolved, &op_name);
 
         let entry_for_element = DispatchEntry {
+            operation_name: op_name.clone(),
             handler: handler.clone(),
             auth_required,
             input_type: input_type.clone(),
@@ -284,6 +287,7 @@ fn build_dispatch_table_from_ops(
             is_one_way,
         };
         let entry_for_action = DispatchEntry {
+            operation_name: op_name,
             handler,
             auth_required,
             input_type,
